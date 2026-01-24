@@ -1,0 +1,3 @@
+# Lambda-specific dependencies (minimal footprint)
+boto3==1.34.34
+numpy==1.26.3
