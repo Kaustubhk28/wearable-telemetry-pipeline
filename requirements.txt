@@ -11,7 +11,7 @@ python-dotenv>=1.0.0
 
 # HTTP Client
 requests>=2.31.0
-httpx>=0.26.0
+httpx>=0.26.0,<0.28.0  # newer versions break the FastAPI test client pinned above
 
 # Data Processing
 numpy>=1.26.0,<2.0.0
