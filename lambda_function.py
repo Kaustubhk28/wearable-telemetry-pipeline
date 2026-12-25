@@ -19,7 +19,9 @@ from typing import Dict, List, Optional
 import boto3
 from boto3.dynamodb.conditions import Key
 
-from records import device_profile, fleet, hour_prefix, to_item, to_json_lines, to_utc, utc_now
+from records import (
+    device_profile, fleet, hour_prefix, is_charging, next_battery, to_item, to_json_lines, to_utc, utc_now
+)
 
 try:
     # On your own computer, settings come from .env. Lambda sets them itself.
@@ -48,8 +50,6 @@ def get_device_status(hour: int) -> str:
         return "sleeping"
     elif 6 <= hour < 7:
         return "active"  # Morning workout
-    elif random.random() < 0.05:
-        return "charging"
     elif random.random() < 0.02:
         return "offline"
     elif random.random() < 0.3:
@@ -111,26 +111,6 @@ def generate_wir_metrics(status: str) -> Dict:
     }
 
 
-def calculate_battery_drain(current_battery: float, status: str, wir_data_rate: float) -> float:
-    """
-    Calculate battery consumption based on device usage
-    Business Logic: Wi-R extreme efficiency = minimal battery drain
-    """
-    if status == "charging":
-        return min(100.0, current_battery + random.uniform(5.0, 10.0))
-    
-    base_drain = 0.01  # Base drain per reading (5 min)
-    
-    if status == "active":
-        base_drain *= 2.0
-    
-    # Data transfer impact (minimal due to Wi-R efficiency)
-    data_drain = wir_data_rate * 0.001
-    
-    total_drain = base_drain + data_drain
-    return max(0.0, current_battery - total_drain)
-
-
 def last_reading(device_id: str, before: datetime) -> Optional[Dict]:
     """The device's newest reading before this time, or None if it's new."""
     page = dynamodb.Table(DYNAMODB_TABLE).query(
@@ -146,8 +126,6 @@ def generate_telemetry_point(
 ) -> Dict:
     """One reading. Battery, uptime and data sent carry on from the device's last one."""
     profile = device_profile(device_id)
-    status = get_device_status(timestamp.hour)
-    wir = generate_wir_metrics(status)
 
     if last:
         elapsed = timestamp - datetime.fromisoformat(last["timestamp"])
@@ -157,7 +135,10 @@ def generate_telemetry_point(
     else:
         battery, uptime_hours, data_sent_mb = profile["first_battery"], profile["first_uptime_hours"], 0.0
 
-    battery = calculate_battery_drain(battery, status, wir["wir_data_rate_mbps"])
+    was_charging = last is not None and last["status"] == "charging"
+    status = "charging" if is_charging(battery, was_charging) else get_device_status(timestamp.hour)
+    wir = generate_wir_metrics(status)
+    battery = next_battery(battery, status, wir["wir_data_rate_mbps"])
     data_sent_mb += wir["wir_data_rate_mbps"] * 5 / 60
 
     if status == "active":

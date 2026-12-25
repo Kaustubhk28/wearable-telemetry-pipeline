@@ -8,7 +8,7 @@ Simulates a fleet of wearable devices and moves their readings through AWS, from
 
 ![The dashboard: how many devices are reporting, four headline numbers, and charts of what the devices were doing over the last 24 hours](dashboard/preview.png)
 
-Each reading has the device's status and battery, heart rate, body temperature and steps, and the quality of its Wi-R radio link. The numbers follow a daily pattern: heart rates drop at night, and the battery drains faster when a device is active.
+Each reading has the device's status and battery, heart rate, body temperature and steps, and the quality of its Wi-R radio link. The numbers follow a daily pattern: heart rates drop at night, and the battery drains faster when a device is active. A charge lasts about five days, and a device is plugged in when it drops below 15%.
 
 ## How it works
 
@@ -117,7 +117,7 @@ aws cloudformation delete-stack --stack-name wearable-telemetry-development
 
 ## Tests
 
-143 tests run on every push, against AWS services simulated with moto. They cover the API, the Lambda function, the loader, the simulator, the numbers behind the dashboard and the CloudFormation template. The workflow also checks the template with cfn-lint, then builds the container and makes sure it starts and refuses requests without a key.
+154 tests run on every push, against AWS services simulated with moto. They cover the API, the Lambda function, the loader, the simulator, the numbers behind the dashboard and the CloudFormation template. The workflow also checks the template with cfn-lint, then builds the container and makes sure it starts and refuses requests without a key.
 
 ## Not done yet
 

@@ -9,7 +9,6 @@ import pytest
 import lambda_function
 from data_simulator import DeviceFleet
 from lambda_function import (
-    calculate_battery_drain,
     generate_heart_rate,
     generate_telemetry_point,
     generate_wir_metrics,
@@ -17,6 +16,7 @@ from lambda_function import (
     lambda_handler,
     last_reading,
 )
+from records import is_charging, next_battery
 
 EVENT = {"source": "aws.events", "detail-type": "Scheduled Event", "time": "2026-12-24T10:30:00Z"}
 LATER = {**EVENT, "time": "2026-12-24T10:35:00Z"}
@@ -56,7 +56,7 @@ class TestDeviceStatusLogic:
         assert len(statuses) > 1
         
         # All should be valid statuses
-        valid_statuses = {"active", "idle", "charging", "offline"}
+        valid_statuses = {"active", "idle", "offline"}
         assert statuses.issubset(valid_statuses)
 
 
@@ -179,7 +179,7 @@ class TestBatteryCalculation:
     def test_battery_charging_increases(self):
         """Test battery increases when charging"""
         initial_battery = 50.0
-        new_battery = calculate_battery_drain(initial_battery, "charging", 0.0)
+        new_battery = next_battery(initial_battery, "charging", 0.0)
         
         assert new_battery > initial_battery or new_battery == 100.0
         assert new_battery <= 100.0
@@ -187,7 +187,7 @@ class TestBatteryCalculation:
     def test_battery_active_drains(self):
         """Test battery drains during active use"""
         initial_battery = 50.0
-        new_battery = calculate_battery_drain(initial_battery, "active", 5.0)
+        new_battery = next_battery(initial_battery, "active", 5.0)
         
         assert new_battery < initial_battery
         assert new_battery >= 0.0
@@ -195,14 +195,14 @@ class TestBatteryCalculation:
     def test_battery_never_negative(self):
         """Test battery never goes below zero"""
         initial_battery = 0.1
-        new_battery = calculate_battery_drain(initial_battery, "active", 10.0)
+        new_battery = next_battery(initial_battery, "active", 10.0)
         
         assert new_battery >= 0.0
     
     def test_battery_never_exceeds_100(self):
         """Test battery never exceeds 100%"""
         initial_battery = 99.5
-        new_battery = calculate_battery_drain(initial_battery, "charging", 0.0)
+        new_battery = next_battery(initial_battery, "charging", 0.0)
         
         assert new_battery <= 100.0
     
@@ -210,11 +210,17 @@ class TestBatteryCalculation:
         """Test higher data rate causes more battery drain"""
         initial_battery = 50.0
         
-        low_drain = calculate_battery_drain(initial_battery, "active", 1.0)
-        high_drain = calculate_battery_drain(initial_battery, "active", 10.0)
+        low_drain = next_battery(initial_battery, "active", 1.0)
+        high_drain = next_battery(initial_battery, "active", 10.0)
         
         # Higher data rate should drain more (though effect is minimal due to Wi-R efficiency)
         assert high_drain <= low_drain
+
+    @pytest.mark.parametrize("battery, was_charging, expected", [
+        (15, False, False), (14.9, False, True), (50, False, False), (50, True, True), (94.9, True, True), (95, True, False),
+    ])
+    def test_charges_when_low_until_nearly_full(self, battery, was_charging, expected):
+        assert is_charging(battery, was_charging) is expected
 
 
 class TestTelemetryPoint:
@@ -237,6 +243,16 @@ class TestTelemetryPoint:
         assert second["uptime_hours"] == pytest.approx(first["uptime_hours"] + 1, abs=0.02)
         assert second["total_data_transmitted_mb"] > first["total_data_transmitted_mb"]
         assert second["firmware_version"] == first["firmware_version"]
+
+    @pytest.mark.parametrize("last_status, battery, charging", [
+        ("idle", 10.0, True), ("charging", 50.0, True), ("idle", 50.0, False), ("charging", 97.0, False),
+    ])
+    def test_charging_carries_on_between_runs(self, last_status, battery, charging):
+        last = generate_telemetry_point("WIR-TEST1234", "smartwatch", WHEN)
+        last.update(status=last_status, battery_percentage=battery)
+        point = generate_telemetry_point("WIR-TEST1234", "smartwatch", WHEN + timedelta(minutes=5), last=last)
+        assert (point["status"] == "charging") is charging
+        assert (point["battery_percentage"] > battery) is charging
 
     def test_offline_device_sends_no_body_data(self):
         with patch.object(lambda_function, "get_device_status", return_value="offline"):
