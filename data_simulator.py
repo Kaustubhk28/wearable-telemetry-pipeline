@@ -4,12 +4,12 @@ Generates realistic sensor data for IoT wearable devices with Wi-R communication
 """
 
 import random
-import numpy as np
 from datetime import datetime, timedelta
 import json
-import uuid
 from typing import List, Dict
 from enum import Enum
+
+from records import device_profile, fleet, utc_now
 
 
 class DeviceStatus(Enum):
@@ -26,17 +26,18 @@ class WearableDataSimulator:
     def __init__(self, device_id: str, device_type: str = "fitness_tracker"):
         self.device_id = device_id
         self.device_type = device_type
-        self.firmware_version = f"v{random.randint(1, 3)}.{random.randint(0, 9)}.{random.randint(0, 20)}"
         
-        # Baseline physiological metrics (varies per "user")
-        self.base_heart_rate = random.randint(60, 80)
-        self.base_temp = random.uniform(36.5, 37.2)
-        self.user_age = random.randint(20, 65)
+        # What stays the same for this device and its wearer
+        profile = device_profile(device_id)
+        self.firmware_version = profile["firmware_version"]
+        self.base_heart_rate = profile["base_heart_rate"]
+        self.base_temp = profile["base_temp"]
         
         # Device state
-        self.battery_level = random.uniform(70, 100)
+        self.battery_level = profile["first_battery"]
         self.total_data_transmitted_mb = 0
-        self.device_start_time = datetime.now() - timedelta(days=random.randint(1, 90))
+        self.first_uptime_hours = profile["first_uptime_hours"]
+        self.first_seen = None
         
     def _get_device_status(self, hour: int) -> DeviceStatus:
         """Determine device status based on time of day"""
@@ -66,7 +67,7 @@ class WearableDataSimulator:
             hr = self.base_heart_rate + random.randint(-5, 10)
         
         # Add realistic noise
-        hr += np.random.normal(0, 2)
+        hr += random.gauss(0, 2)
         return round(max(40, min(200, hr)), 1)
     
     def _generate_steps(self, hour: int, status: DeviceStatus) -> int:
@@ -130,6 +131,9 @@ class WearableDataSimulator:
         hour = timestamp.hour
         status = self._get_device_status(hour)
         
+        if self.first_seen is None:
+            self.first_seen = timestamp
+        
         # Generate all metrics
         heart_rate = self._generate_heart_rate(hour, status)
         steps = self._generate_steps(hour, status)
@@ -137,7 +141,7 @@ class WearableDataSimulator:
         
         # Update device state
         if wir_metrics["data_transfer_rate_mbps"] > 0:
-            self.total_data_transmitted_mb += (wir_metrics["data_transfer_rate_mbps"] * 5 / 60)  # 5 sec intervals
+            self.total_data_transmitted_mb += (wir_metrics["data_transfer_rate_mbps"] * 5 / 60)
         
         battery = self._update_battery(status, wir_metrics)
         
@@ -157,7 +161,7 @@ class WearableDataSimulator:
             # Device status
             "status": status.value,
             "battery_percentage": battery,
-            "uptime_hours": round((timestamp - self.device_start_time).total_seconds() / 3600, 2),
+            "uptime_hours": round(self.first_uptime_hours + (timestamp - self.first_seen).total_seconds() / 3600, 2),
             
             # Physiological metrics
             "heart_rate_bpm": heart_rate,
@@ -184,15 +188,8 @@ class DeviceFleet:
     """Manages multiple wearable devices"""
     
     def __init__(self, num_devices: int = 20):
-        self.devices = []
-        device_types = ["fitness_tracker", "smartwatch", "health_monitor", "sports_band"]
-        
-        for i in range(num_devices):
-            device_id = f"WIR-{uuid.uuid4().hex[:8].upper()}"
-            device_type = random.choice(device_types)
-            self.devices.append(WearableDataSimulator(device_id, device_type))
-        
-        print(f"✓ Initialized fleet with {num_devices} devices")
+        self.devices = [WearableDataSimulator(**device) for device in fleet(num_devices)]
+        print(f"Initialized fleet with {num_devices} devices")
     
     def generate_batch(self, timestamp: datetime) -> List[Dict]:
         """Generate data from all devices at given timestamp"""
@@ -207,9 +204,8 @@ class DeviceFleet:
         print(f"\nGenerating {days} days of historical data...")
         all_data = []
         
-        start_date = datetime.now() - timedelta(days=days)
-        current_time = start_date
-        end_time = datetime.now()
+        end_time = utc_now()
+        current_time = end_time - timedelta(days=days)
         
         data_points = 0
         while current_time < end_time:
@@ -222,14 +218,14 @@ class DeviceFleet:
             if data_points % 5000 == 0:
                 print(f"  Generated {data_points:,} data points...")
         
-        print(f"✓ Generated {len(all_data):,} total data points")
+        print(f"Generated {len(all_data):,} total data points")
         return all_data
     
     def save_to_json(self, data: List[Dict], filename: str):
         """Save data to JSON file"""
         with open(filename, 'w') as f:
             json.dump(data, f, indent=2)
-        print(f"✓ Saved data to {filename}")
+        print(f"Saved data to {filename}")
     
     def save_to_csv(self, data: List[Dict], filename: str):
         """Save data to CSV file"""
@@ -243,7 +239,7 @@ class DeviceFleet:
             writer = csv.DictWriter(f, fieldnames=keys)
             writer.writeheader()
             writer.writerows(data)
-        print(f"✓ Saved data to {filename}")
+        print(f"Saved data to {filename}")
 
 
 # Example usage
@@ -254,22 +250,22 @@ if __name__ == "__main__":
     print("=" * 60)
     
     # Create device fleet
-    fleet = DeviceFleet(num_devices=20)
+    devices = DeviceFleet(num_devices=20)
     
     # Generate 7 days of historical data (5-minute intervals)
-    historical_data = fleet.generate_historical_data(days=7, interval_minutes=5)
+    historical_data = devices.generate_historical_data(days=7, interval_minutes=5)
     
     # Save in both formats
-    fleet.save_to_json(historical_data, "wearable_telemetry_data.json")
-    fleet.save_to_csv(historical_data, "wearable_telemetry_data.csv")
+    devices.save_to_json(historical_data, "wearable_telemetry_data.json")
+    devices.save_to_csv(historical_data, "wearable_telemetry_data.csv")
     
     print("\n" + "=" * 60)
     print("Sample Data Point:")
     print("=" * 60)
     print(json.dumps(historical_data[0], indent=2))
     
-    print("\n✓ Data generation complete!")
-    print(f"  Total devices: {len(fleet.devices)}")
+    print("\nData generation complete!")
+    print(f"  Total devices: {len(devices.devices)}")
     print(f"  Total data points: {len(historical_data):,}")
-    print(f"  Time range: 7 days")
+    print("  Time range: 7 days")
     print(f"  Data interval: 5 minutes")

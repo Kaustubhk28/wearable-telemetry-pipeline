@@ -1,4 +1,4 @@
-.PHONY: help setup install test run docker-build docker-run deploy clean
+.PHONY: help setup install test run docker-build docker-run docker-stop clean
 
 help:
 	@echo "Wearable Telemetry Pipeline - Available Commands:"
@@ -9,18 +9,19 @@ help:
 	@echo "  run            - Run FastAPI service locally"
 	@echo "  docker-build   - Build Docker image"
 	@echo "  docker-run     - Run service in Docker container"
+	@echo "  docker-stop    - Stop the Docker container"
 	@echo "  clean          - Clean up generated files"
 
 setup:
 	python -m venv venv
-	.\venv\Scripts\activate && pip install --upgrade pip && pip install -r requirements.txt
+	.\venv\Scripts\activate && pip install --upgrade pip && pip install -r requirements-dev.txt
 
 install:
 	pip install --upgrade pip
-	pip install -r requirements.txt
+	pip install -r requirements-dev.txt
 
 test:
-	pytest tests/ -v --tb=short --cov=. --cov-report=term-missing
+	pytest tests -q
 
 run:
 	python fastapi_service.py
@@ -29,10 +30,10 @@ docker-build:
 	docker build -t wearable-telemetry-api:latest .
 
 docker-run:
-	docker-compose up -d
+	docker compose up -d
 
 docker-stop:
-	docker-compose down
+	docker compose down
 
 clean:
 	rm -rf __pycache__ .pytest_cache .coverage htmlcov

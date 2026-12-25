@@ -1,0 +1,570 @@
+<!doctype html>
+<!-- One page, two uses. Opened as a file or from GitHub Pages, it shows the simulated data in sample.js.
+     Served by fastapi_service.py at /dashboard, data-source is "api" and it shows live readings. -->
+<html lang="en" data-source="sample">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wearable fleet dashboard</title>
+<meta name="description" content="What a fleet of simulated wearable devices is doing, from the wearable telemetry pipeline project.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='4' fill='%23257de0'/%3E%3Cpath d='M2 9h3l2-5 2 8 2-3h3' fill='none' stroke='%23fff' stroke-width='1.6' stroke-linejoin='round' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>
+:root {
+  color-scheme: only light;
+  --surface: #ffffff; --ink: #131b33; --soft: #55607a; --line: #d3dae8; --grid: #e7ebf3; --tint: #f0f3f9;
+  --measure: #257de0; --track: #cce3fd; --link: #2247b5; --critical: #dc3c3d;
+  --sleeping: #6a4ce2; --idle: #00b894; --active: #f2a600; --charging: #ee7fac; --offline: #9aa3b5;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--surface); color: var(--ink); font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 1120px; margin: 0 auto; padding: 32px 24px 64px; }
+h1, h2, h3, p, ul, dl, dd { margin: 0; padding: 0; }
+h1 { font-size: 28px; line-height: 1.2; font-weight: 650; letter-spacing: -.01em; }
+h2 { font-size: 20px; line-height: 1.3; font-weight: 650; }
+h3 { font-size: 16px; line-height: 1.4; font-weight: 600; }
+a { color: var(--link); text-underline-offset: 3px; }
+:focus-visible { outline: 2px solid var(--link); outline-offset: 3px; border-radius: 3px; }
+.soft { color: var(--soft); }
+.lead { margin-top: 6px; max-width: 68ch; color: var(--soft); }
+button, input { font: inherit; color: inherit; }
+.button { padding: 7px 14px; border: 1px solid var(--line); border-radius: 8px; background: none; cursor: pointer; }
+.button:hover { background: var(--tint); }
+
+/* Time range */
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; margin: 24px 0 36px; }
+fieldset { display: flex; margin: 0; padding: 3px; border: 0; border-radius: 10px; background: var(--tint); }
+legend { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+fieldset label { position: relative; padding: 5px 14px; border-radius: 7px; cursor: pointer; }
+fieldset input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+fieldset label:has(:checked) { background: var(--surface); box-shadow: 0 0 0 1px var(--line); font-weight: 600; }
+fieldset label:has(:focus-visible) { outline: 2px solid var(--link); outline-offset: 1px; }
+
+/* The key form and messages */
+.notice { max-width: 460px; margin-top: 32px; }
+.notice form { display: flex; gap: 8px; margin-top: 16px; }
+.notice input { flex: 1; min-width: 0; padding: 7px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.problem { margin-top: 12px; }
+
+#view { transition: opacity .15s; }
+#view.loading { opacity: .5; }
+section { margin-top: 48px; }
+
+/* Right now: one dot for each device */
+.states { display: flex; flex-wrap: wrap; gap: 20px 36px; margin-top: 16px; list-style: none; }
+.states p { display: flex; align-items: baseline; gap: 6px; }
+.states b { font-size: 20px; font-weight: 650; }
+.dots { display: flex; flex-wrap: wrap; gap: 4px; max-width: 380px; margin-top: 6px; }
+.dot { width: 16px; height: 16px; border-radius: 50%; background: var(--c); }
+.dot.quiet { background: none; border: 2px solid var(--soft); }
+
+.numbers { display: grid; grid-template-columns: repeat(4, 1fr); margin-top: 36px; border-block: 1px solid var(--line); }
+.numbers div { padding: 16px 20px; border-left: 1px solid var(--line); }
+.numbers div:first-child { padding-left: 0; border-left: 0; }
+.numbers dt { color: var(--soft); font-size: 14px; }
+.numbers dd.value { font-size: 30px; line-height: 1.25; font-weight: 650; letter-spacing: -.01em; }
+.numbers dd.note { color: var(--soft); font-size: 14px; }
+
+/* Charts */
+.legend { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 8px 0 4px; list-style: none; font-size: 14px; color: var(--soft); }
+.legend li { display: flex; align-items: center; gap: 6px; }
+.swatch { width: 10px; height: 10px; border-radius: 3px; background: var(--c); flex: none; }
+.trio { display: grid; grid-template-columns: repeat(3, 1fr); gap: 32px; margin-top: 36px; }
+.trio > div { min-width: 0; }
+.chart { margin-top: 8px; }
+.chart svg { display: block; width: 100%; overflow: visible; touch-action: pan-y; }
+.chart text { fill: var(--soft); font-size: 12px; font-variant-numeric: tabular-nums; }
+.chart text.mark { fill: var(--ink); font-weight: 600; paint-order: stroke; stroke: var(--surface); stroke-width: 5px; stroke-linejoin: round; }
+#tip { position: absolute; z-index: 1; top: 0; left: 0; pointer-events: none; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); box-shadow: 0 4px 14px rgb(10 16 40 / .14); font-size: 14px; line-height: 1.45; white-space: nowrap; }
+#tip p { display: flex; align-items: center; gap: 7px; }
+#tip i { width: 12px; height: 3px; border-radius: 2px; background: var(--c); }
+
+/* Tables */
+details { margin-top: 28px; }
+summary { width: fit-content; color: var(--link); cursor: pointer; }
+.scroll { overflow-x: auto; margin-top: 12px; }
+table { width: 100%; border-collapse: collapse; font-size: 15px; font-variant-numeric: tabular-nums; }
+th, td { padding: 6px 16px 6px 0; border-bottom: 1px solid var(--grid); text-align: left; white-space: nowrap; }
+thead th { border-color: var(--line); color: var(--soft); font-size: 14px; font-weight: 500; }
+tbody th { font-weight: 600; }
+.number { text-align: right; }
+#devices th:last-child, #devices td:last-child { padding-right: 0; }
+th button { padding: 0; border: 0; background: none; cursor: pointer; }
+th button:hover, th[aria-sort] button { color: var(--ink); }
+th[aria-sort] button { font-weight: 650; }
+th[aria-sort=ascending] button::after { content: " \2191"; }
+th[aria-sort=descending] button::after { content: " \2193"; }
+.kind { display: block; font-weight: 400; font-size: 13px; color: var(--soft); }
+.state { display: inline-flex; align-items: center; gap: 8px; }
+.meter { display: inline-block; width: 64px; height: 6px; margin-right: 10px; border-radius: 3px; background: var(--track); vertical-align: 2px; overflow: hidden; }
+.meter i { display: block; height: 100%; border-radius: 3px; background: var(--measure); }
+.percent { display: inline-block; min-width: 3.4em; }
+.low .meter { margin-left: 6px; }
+.low .meter i { background: var(--critical); }
+footer { margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--line); color: var(--soft); font-size: 14px; }
+
+@media (max-width: 860px) { .trio { grid-template-columns: 1fr; } }
+@media (max-width: 640px) {
+  main { padding: 24px 16px 48px; }
+  .numbers { grid-template-columns: 1fr 1fr; }
+  .numbers div { padding: 14px 12px; }
+  .numbers div:nth-child(odd) { padding-left: 0; border-left: 0; }
+  .numbers div:nth-child(n+3) { border-top: 1px solid var(--line); }
+  #devices .seen, #devices .link { display: none; }
+  #devices .meter { display: none; }
+  #devices th, #devices td { padding-right: 10px; }
+}
+</style>
+</head>
+<body>
+<main>
+  <h1>Wearable fleet</h1>
+  <p class="lead" id="lead"></p>
+
+  <div class="notice" id="notice" hidden>
+    <h2 id="notice-title"></h2>
+    <p class="lead" id="notice-text"></p>
+    <form id="key-form" hidden>
+      <input id="key" type="password" aria-label="API key" autocomplete="off" required>
+      <button class="button">Open</button>
+    </form>
+    <p class="problem" id="problem" role="alert"></p>
+  </div>
+
+  <div class="bar" id="bar" hidden>
+    <fieldset id="range">
+      <legend>Time range</legend>
+      <label><input type="radio" name="hours" value="24" checked>24 hours</label>
+      <label><input type="radio" name="hours" value="72">3 days</label>
+      <label><input type="radio" name="hours" value="168">7 days</label>
+    </fieldset>
+    <button class="button" id="refresh" hidden>Refresh</button>
+    <span class="soft" id="updated" role="status"></span>
+  </div>
+
+  <div id="view" hidden>
+    <h2 id="headline"></h2>
+    <ul class="states" id="states"></ul>
+    <dl class="numbers" id="numbers"></dl>
+
+    <section>
+      <h2>What the devices were doing</h2>
+      <p class="soft">Share of readings in each state. Times are in UTC.</p>
+      <ul class="legend" id="legend"></ul>
+      <div class="chart" id="chart-states"></div>
+      <div class="trio">
+        <div><h3>Average heart rate</h3><p class="soft">Beats per minute</p><div class="chart" id="chart-heart"></div></div>
+        <div><h3>Steps</h3><p class="soft" id="steps-unit"></p><div class="chart" id="chart-steps"></div></div>
+        <div><h3>Unusual readings</h3><p class="soft">Flagged by the devices</p><div class="chart" id="chart-odd"></div></div>
+      </div>
+      <details>
+        <summary>See these numbers as a table</summary>
+        <div class="scroll"><table id="figures"></table></div>
+      </details>
+    </section>
+
+    <section>
+      <h2>Devices</h2>
+      <p class="soft">The newest reading from each one. Choose a column to sort by it.</p>
+      <div class="scroll"><table id="devices"></table></div>
+    </section>
+  </div>
+
+  <footer>Part of the <a href="https://github.com/Kaustubhk28/wearable-telemetry-pipeline">wearable telemetry pipeline</a>, by Kaustubh Sunil Khedekar.</footer>
+</main>
+<div id="tip" hidden></div>
+
+<script>
+"use strict";
+const LIVE = document.documentElement.dataset.source === "api";
+const REFRESH_EVERY = 5 * 60 * 1000;  // As often as new readings arrive
+const LOW_BATTERY = 20;
+// Bottom to top in the chart. The order keeps neighbours apart for colour-blind readers.
+const STATES = [["sleeping", "Sleeping"], ["idle", "Idle"], ["active", "Active"], ["charging", "Charging"], ["offline", "Offline"]];
+const NAMES = Object.fromEntries(STATES);
+
+const $ = id => document.getElementById(id);
+const number = n => n.toLocaleString("en-US");
+const show = (value, unit = "") => value == null ? "None" : number(value) + unit;
+const plural = (n, word) => `${number(n)} ${word}${n === 1 ? "" : "s"}`;
+const percent = n => `${n.toFixed(1)}%`;
+const share = (part, whole) => whole ? 100 * part / whole : 0;
+
+// Every time from the server is UTC, written without an offset
+const time = text => new Date(text + "Z");
+const format = options => { const f = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", ...options }); return date => f.format(date); };
+const day = format({ month: "short", day: "numeric" });
+const longDay = format({ month: "long", day: "numeric", year: "numeric" });
+const clock = format({ hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+
+/** An element with its text and children. Text is never read as HTML. */
+function make(tag, properties = {}, ...children) {
+  const { color, ...rest } = properties;
+  const element = Object.assign(document.createElement(tag), rest);
+  if (color) element.style.setProperty("--c", color);
+  element.append(...children);
+  return element;
+}
+function draw(tag, attributes, parent, text) {
+  const element = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [name, value] of Object.entries(attributes)) element.setAttribute(name, value);
+  if (text != null) element.textContent = text;
+  parent.append(element);
+  return element;
+}
+
+/* ---- Hover box, shared by every chart ---- */
+const tip = $("tip");
+function showTip(x, y, title, rows) {
+  tip.replaceChildren(make("div", { className: "soft" }, title), ...rows.map(([value, name, color]) =>
+    make("p", {}, ...(color ? [make("i", { color })] : []), make("strong", {}, value), make("span", { className: "soft" }, name))));
+  tip.hidden = false;
+  const { width, height } = tip.getBoundingClientRect();
+  const left = x + 16 + width > innerWidth - 8 ? x - 16 - width : x + 16;
+  const top = Math.max(8, Math.min(y - height / 2, innerHeight - height - 8));
+  tip.style.transform = `translate(${Math.max(8, left) + scrollX}px, ${top + scrollY}px)`;
+}
+const hideTip = () => { tip.hidden = true; };
+
+/* ---- Charts ---- */
+function niceTicks(low, high, about) {
+  const rough = (high - low) / about || 1;
+  const power = 10 ** Math.floor(Math.log10(rough));
+  const step = Math.max(1, [1, 2, 5, 10].map(n => n * power).find(n => n >= rough));
+  const ticks = [];
+  for (let tick = Math.floor(low / step) * step; tick < high + step; tick += step) ticks.push(tick);
+  return ticks;
+}
+
+let clearChart = null;  // Clears the highlight on whichever chart has one
+
+/** Axes, hover, touch and arrow keys. `paint` adds the marks and `rows` fills the hover box for one column. */
+function chart(host, data, { height, ticks, unit = "", label, paint, rows }) {
+  const width = host.clientWidth;
+  const box = { left: 40, right: width - 4, top: 18, bottom: height - 24 };
+  const columns = data.columns, count = columns.length;
+  const band = (box.right - box.left) / count;
+  const [low, high] = [ticks[0], ticks.at(-1)];
+  const x = n => box.left + n * band;
+  const y = value => box.bottom - (value - low) / (high - low) * (box.bottom - box.top);
+
+  const svg = draw("svg", { height, viewBox: `0 0 ${width} ${height}`, role: "img", tabindex: 0, "aria-label": label }, { append: e => host.replaceChildren(e) });
+  const cursor = draw("rect", { y: box.top, width: band, height: box.bottom - box.top, fill: "var(--tint)", visibility: "hidden" }, svg);
+  for (const tick of ticks) {
+    draw("line", { x1: box.left, x2: box.right, y1: y(tick), y2: y(tick), stroke: tick === low ? "var(--line)" : "var(--grid)" }, svg);
+    draw("text", { x: box.left - 8, y: y(tick) + 4, "text-anchor": "end" }, svg, number(tick) + unit);
+  }
+
+  // Times go under clock hours or midnights, wherever the columns happen to start
+  const start = time(columns[0].start).getTime(), hour = 3600e3, span = count * data.column_hours * hour;
+  const step = (data.hours > 24 ? (data.hours > 72 && width < 420 ? 48 : 24) : width < 700 ? 6 : 3) * hour;
+  for (let at = Math.ceil(start / step) * step; at <= start + span; at += step) {
+    const left = box.left + (at - start) / span * (box.right - box.left), date = new Date(at);
+    const text = date.getUTCHours() === 0 ? day(date) : clock(date);
+    if (left < box.left + 12 || left > box.right - 16) continue;
+    draw("line", { x1: left, x2: left, y1: box.bottom, y2: box.bottom + 4, stroke: "var(--line)" }, svg);
+    draw("text", { x: left, y: height - 5, "text-anchor": "middle" }, svg, text);
+  }
+
+  const marks = draw("g", {}, svg);
+  const focus = paint({ group: marks, x, y, band, box, bar: Math.min(24, Math.max(2, band - 2)) });
+
+  let current = -1;
+  const select = (n, clientY) => {
+    if (clearChart !== clear) clearChart?.();
+    clearChart = clear;
+    current = Math.max(0, Math.min(count - 1, n));
+    const from = time(columns[current].start), to = new Date(from.getTime() + data.column_hours * hour), area = svg.getBoundingClientRect();
+    cursor.setAttribute("x", x(current));
+    cursor.setAttribute("visibility", "visible");
+    focus?.(current);
+    showTip(area.left + x(current) + band / 2, clientY ?? area.top + height / 2, `${day(from)}, ${clock(from)} to ${clock(to)}`, rows(columns[current]));
+  };
+  const clear = () => {
+    cursor.setAttribute("visibility", "hidden");
+    focus?.(-1);
+    if (clearChart === clear) { clearChart = null; hideTip(); }  // The box may already belong to another chart
+  };
+  const point = event => select(Math.floor((event.clientX - svg.getBoundingClientRect().left - box.left) / band), event.clientY);
+  svg.addEventListener("pointerdown", point);
+  svg.addEventListener("pointermove", point);
+  // After a tap the numbers stay until the next tap somewhere else
+  svg.addEventListener("pointerleave", event => { if (event.pointerType !== "touch") clear(); });
+  svg.addEventListener("focus", () => { if (svg.matches(":focus-visible")) select(count - 1); });
+  svg.addEventListener("blur", clear);
+  svg.addEventListener("keydown", event => {
+    const move = { ArrowLeft: current - 1, ArrowRight: current + 1, Home: 0, End: count - 1 }[event.key];
+    if (move !== undefined) { event.preventDefault(); select(move); }
+    if (event.key === "Escape") clear();
+  });
+}
+
+/** A column with a rounded top and a square bottom */
+function column(group, left, top, width, bottom, color) {
+  const r = Math.min(4, width / 2, bottom - top);
+  draw("path", { fill: color, d: `M${left} ${bottom}V${top + r}q0 ${-r} ${r} ${-r}h${width - 2 * r}q${r} 0 ${r} ${r}V${bottom}z` }, group);
+}
+
+function stateChart(data) {
+  chart($("chart-states"), data, {
+    height: 260, ticks: [0, 25, 50, 75, 100], unit: "%",
+    label: "Share of readings in each state over time. The same numbers are in the table below.",
+    paint({ group, x, y, band, bar }) {
+      data.columns.forEach((c, n) => {
+        const left = x(n) + (band - bar) / 2, present = STATES.filter(([key]) => c.status[key]);
+        let sum = 0;
+        present.forEach(([key], i) => {
+          const bottom = y(share(sum, c.readings)) - (i ? 2 : 0), top = y(share(sum += c.status[key], c.readings));
+          if (bottom - top < .5) return;
+          if (i === present.length - 1) column(group, left, top, bar, bottom, `var(--${key})`);
+          else draw("rect", { x: left, y: top, width: bar, height: bottom - top, fill: `var(--${key})` }, group);
+        });
+      });
+    },
+    rows: c => c.readings ? STATES.filter(([key]) => c.status[key]).reverse()
+      .map(([key, name]) => [percent(share(c.status[key], c.readings)), name, `var(--${key})`]) : [["None", "No readings arrived"]],
+  });
+}
+
+function heartChart(data) {
+  const values = data.columns.map(c => c.heart_rate_bpm), known = values.filter(v => v != null);
+  const ticks = known.length ? niceTicks(Math.min(...known) - 2, Math.max(...known), 4) : [40, 60, 80, 100];
+  const peak = values.indexOf(Math.max(...known));
+  chart($("chart-heart"), data, {
+    height: 200, ticks, label: "Average heart rate over time. The same numbers are in the table below.",
+    paint({ group, x, y, band, box }) {
+      let path = "", pen = "M";
+      values.forEach((v, n) => { if (v == null) pen = "M"; else { path += `${pen}${x(n) + band / 2} ${y(v)}`; pen = "L"; } });
+      draw("path", { d: path, fill: "none", stroke: "var(--measure)", "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }, group);
+      const dot = n => draw("circle", { cx: x(n) + band / 2, cy: y(values[n]), r: 4, fill: "var(--measure)", stroke: "var(--surface)", "stroke-width": 2 }, group);
+      if (peak >= 0) {
+        dot(peak);
+        const at = x(peak) + band / 2, anchor = at > box.right - 24 ? "end" : at < box.left + 24 ? "start" : "middle";
+        draw("text", { class: "mark", x: at, y: y(values[peak]) - 9, "text-anchor": anchor }, group, Math.round(values[peak]));
+      }
+      let hover;
+      return n => { hover?.remove(); hover = n >= 0 && values[n] != null ? dot(n) : null; };
+    },
+    rows: c => [[show(c.heart_rate_bpm), "beats per minute", "var(--measure)"]],
+  });
+}
+
+function columnChart(host, data, field, label, words) {
+  const values = data.columns.map(c => c[field] ?? 0), top = Math.max(...values), peak = values.indexOf(top);
+  chart(host, data, {
+    height: 200, ticks: niceTicks(0, Math.max(top - .001, 1), 4), label: `${label} over time. The same numbers are in the table below.`,
+    paint({ group, x, y, band, bar }) {
+      values.forEach((v, n) => { if (v) column(group, x(n) + (band - bar) / 2, y(v), bar, y(0), "var(--measure)"); });
+      if (top) draw("text", { class: "mark", x: x(peak) + band / 2, y: y(top) - 5, "text-anchor": "middle" }, group, number(top));
+    },
+    rows: c => [[show(c[field]), words, "var(--measure)"]],
+  });
+}
+
+/* ---- Everything else on the page ---- */
+function agoText(device, now) {
+  const minutes = Math.round((now - time(device.last_seen)) / 60000);
+  if (minutes < 1) return "Just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  return minutes < 48 * 60 ? `${Math.round(minutes / 60)} h ago` : `${Math.round(minutes / 1440)} days ago`;
+}
+const stateOf = device => device.reporting ? NAMES[device.status] ?? device.status : "Not reporting";
+
+function rightNow({ devices, totals }) {
+  const quiet = totals.devices - totals.reporting;
+  $("headline").textContent = quiet
+    ? `${number(quiet)} of ${plural(totals.devices, "device")} ${quiet === 1 ? "has" : "have"} stopped reporting`
+    : totals.devices === 1 ? "The only device is reporting" : `All ${number(totals.devices)} devices are reporting`;
+  const groups = [...STATES.map(([key, name]) => [name, `var(--${key})`]), ["Not reporting", null]];
+  $("states").replaceChildren(...groups.flatMap(([name, color]) => {
+    const members = devices.filter(d => stateOf(d) === name);
+    if (!members.length) return [];
+    const dots = members.map(d => {
+      const dot = make("span", { className: color ? "dot" : "dot quiet", color });
+      dot.addEventListener("pointermove", e => showTip(e.clientX, e.clientY, d.device_type.replaceAll("_", " "), [[d.device_id, name.toLowerCase(), color]]));
+      dot.addEventListener("pointerleave", hideTip);
+      return dot;
+    });
+    const row = make("div", { className: "dots" }, ...dots);
+    row.setAttribute("aria-hidden", "true");
+    return make("li", {}, make("p", {}, make("b", {}, number(members.length)), name), row);
+  }));
+}
+
+function headlineNumbers({ totals, columns, column_hours, devices }) {
+  const empty = columns.filter(c => !c.readings).length;
+  const lowest = devices.reduce((a, b) => a.battery_percent <= b.battery_percent ? a : b);
+  const size = column_hours === 1 ? "hour" : `${column_hours}-hour period`;
+  $("numbers").replaceChildren(...[
+    ["Readings received", number(totals.readings), empty ? `${plural(empty, size)} had none` : `No empty ${size}s`],
+    ["Unusual readings", number(totals.anomalies), `${percent(share(totals.anomalies, totals.readings))} of all readings`],
+    ["Connection quality", percent(totals.connection_quality_percent), "Average, counting offline as 0"],
+    ["Lowest battery now", percent(lowest.battery_percent), lowest.device_id],
+  ].map(([label, value, note]) => make("div", {}, make("dt", {}, label), make("dd", { className: "value" }, value), make("dd", { className: "note" }, note))));
+}
+
+function figuresTable({ columns, column_hours }) {
+  const cell = text => make("td", { className: "number" }, text);
+  const heads = ["Starting", "Readings", ...STATES.map(([, name]) => name), "Heart rate", "Steps per device", "Unusual"];
+  $("figures").replaceChildren(
+    make("caption", { className: "soft", style: "text-align:left" }, `Each row covers ${plural(column_hours, "hour")}, in UTC.`),
+    make("thead", {}, make("tr", {}, ...heads.map((h, n) => make("th", { scope: "col", className: n ? "number" : "" }, h)))),
+    make("tbody", {}, ...columns.map(c => make("tr", {},
+      make("th", { scope: "row" }, `${day(time(c.start))}, ${clock(time(c.start))}`), cell(number(c.readings)),
+      ...STATES.map(([key]) => cell(percent(share(c.status[key] ?? 0, c.readings)))),
+      cell(show(c.heart_rate_bpm)), cell(show(c.steps_per_device)), cell(number(c.anomalies))))));
+}
+
+// Devices that need a look come first until someone picks a column
+const COLUMNS = [
+  ["Device", d => d.device_id, 1, ""],
+  ["Status", d => stateOf(d), 1, ""],
+  ["Last reading", d => d.last_seen, -1, "seen"],
+  ["Battery", d => d.battery_percent, 1, "number"],
+  ["Connection", d => d.connection_quality_percent, 1, "number link"],
+  ["Unusual", d => d.anomalies, -1, "number"],
+];
+const attention = (a, b) => a.reporting - b.reporting || (b.status === "offline") - (a.status === "offline")
+  || (b.battery_percent < LOW_BATTERY) - (a.battery_percent < LOW_BATTERY) || b.anomalies - a.anomalies;
+let sorting = null;
+
+function deviceTable(data) {
+  const now = time(data.generated_at), devices = [...data.devices];
+  if (sorting) {
+    const value = COLUMNS[sorting.column][1];
+    devices.sort((a, b) => (value(a) < value(b) ? -1 : value(a) > value(b) ? 1 : 0) * sorting.direction);
+  } else devices.sort(attention);
+
+  const heads = COLUMNS.map(([name, , first, className], n) => {
+    const button = make("button", { type: "button" }, name), th = make("th", { scope: "col", className }, button);
+    if (sorting?.column === n) th.setAttribute("aria-sort", sorting.direction > 0 ? "ascending" : "descending");
+    button.addEventListener("click", () => {
+      sorting = { column: n, direction: sorting?.column === n ? -sorting.direction : first };
+      deviceTable(data);
+      $("devices").querySelectorAll("th button")[n].focus();
+    });
+    return th;
+  });
+  $("devices").replaceChildren(
+    make("thead", {}, make("tr", {}, ...heads)),
+    make("tbody", {}, ...devices.map(d => {
+      const low = d.battery_percent < LOW_BATTERY, fill = make("i");
+      fill.style.width = `${d.battery_percent}%`;
+      const dot = make("span", { className: d.reporting ? "swatch" : "swatch dot quiet", color: d.reporting ? `var(--${d.status})` : null });
+      return make("tr", {},
+        make("th", { scope: "row" }, d.device_id, make("span", { className: "kind" }, d.device_type.replaceAll("_", " "))),
+        make("td", {}, make("span", { className: "state" }, dot, stateOf(d))),
+        make("td", { className: "seen" }, agoText(d, now)),
+        make("td", { className: low ? "number low" : "number" }, low ? "Low " : "", make("span", { className: "meter" }, fill), make("span", { className: "percent" }, percent(d.battery_percent))),
+        make("td", { className: "number link" }, percent(d.connection_quality_percent)),
+        make("td", { className: "number" }, number(d.anomalies)));
+    })));
+}
+
+function charts(data) {
+  stateChart(data);
+  heartChart(data);
+  columnChart($("chart-steps"), data, "steps_per_device", "Steps per device", "steps per device");
+  columnChart($("chart-odd"), data, "anomalies", "Unusual readings", "unusual readings");
+}
+
+let shown = null;
+function render(data) {
+  hideTip();
+  shown = data;
+  const now = time(data.generated_at);
+  $("bar").hidden = false;
+  $("updated").textContent = LIVE ? `Updated ${clock(now)} UTC` : `Up to ${longDay(now)}, ${clock(now)} UTC`;
+  $("view").hidden = !data.devices.length;
+  if (!data.devices.length) {
+    return notice("No readings in this time range", "Choose a longer range, or load some data with: python aws_pipeline.py");
+  }
+  $("notice").hidden = true;
+  $("steps-unit").textContent = data.column_hours === 1 ? "Per device, each hour" : `Per device, every ${data.column_hours} hours`;
+  rightNow(data);
+  headlineNumbers(data);
+  charts(data);
+  figuresTable(data);
+  deviceTable(data);
+}
+
+function notice(title, text, { form = false, problem = "" } = {}) {
+  $("notice").hidden = false;
+  $("notice-title").textContent = title;
+  $("notice-text").textContent = text;
+  $("key-form").hidden = !form;
+  $("problem").textContent = problem;
+}
+
+/* ---- Getting the data ---- */
+const chosenHours = () => document.querySelector("[name=hours]:checked").value;
+// Kept for this browser tab only
+let key = LIVE ? sessionStorage.getItem("api-key") : null;
+
+function askForKey(problem) {
+  key = null;
+  sessionStorage.removeItem("api-key");
+  $("bar").hidden = $("view").hidden = true;
+  notice("Enter your API key", "It's the API_KEY value in the .env file of the computer running the API.", { form: true, problem });
+  $("key").focus();
+}
+
+let latest = 0;
+async function load() {
+  if (!LIVE) return render(window.SAMPLE[chosenHours()]);
+  if (!key) return askForKey();
+  const request = ++latest;
+  $("view").classList.add("loading");
+  if (!shown) notice("Getting the readings", "This can take a few seconds.");
+  try {
+    const response = await fetch(`/metrics/overview?hours=${chosenHours()}`, { headers: { "X-API-Key": key } });
+    const data = await response.json().catch(() => null);
+    if (request !== latest) return;  // A newer choice is already on its way
+    if (response.status === 401) return askForKey("That key didn't work. Check it and try again.");
+    if (response.status === 503) return askForKey("The API has no key set. Add API_KEY to its .env file and restart it.");
+    if (!response.ok || !data) throw new Error(`The API answered ${response.status}`);
+    render(data);
+  } catch (error) {
+    if (request !== latest) return;
+    console.warn(error);
+    $("bar").hidden = false;
+    notice("Couldn't get the readings", `${shown ? "The numbers below are from the last time it worked. " : ""}Check that the API is running and can reach AWS, then choose Refresh.`);
+  } finally {
+    if (request === latest) $("view").classList.remove("loading");
+  }
+}
+
+$("legend").replaceChildren(...STATES.map(([state, name]) => make("li", {}, make("span", { className: "swatch", color: `var(--${state})` }), name)));
+$("range").addEventListener("change", load);
+$("refresh").addEventListener("click", load);
+$("key-form").addEventListener("submit", event => {
+  event.preventDefault();
+  key = $("key").value.trim();
+  sessionStorage.setItem("api-key", key);
+  $("key").value = "";
+  load();
+});
+let lastWidth = innerWidth;
+addEventListener("resize", () => {
+  if (innerWidth === lastWidth || !shown?.devices.length || $("view").hidden) return;
+  lastWidth = innerWidth;
+  hideTip();
+  charts(shown);
+});
+addEventListener("pointerdown", event => { if (!event.target.closest(".chart svg")) clearChart?.(); });
+
+if (LIVE) {
+  $("lead").textContent = "Live readings from your DynamoDB table.";
+  $("refresh").hidden = false;
+  setInterval(() => { if (key && !document.hidden) load(); }, REFRESH_EVERY);
+  load();
+} else {
+  $("lead").textContent = "This is a demo. A program in this project made up the readings for 20 pretend devices, so there are no real people or health data here.";
+  const sample = make("script", { src: "sample.js" });
+  sample.onload = load;
+  sample.onerror = () => notice("The demo data is missing", "Make it with: python overview.py");
+  document.head.append(sample);
+}
+</script>
+</body>
+</html>

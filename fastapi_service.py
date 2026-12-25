@@ -1,71 +1,93 @@
 """
-FastAPI Microservice for Wearable Device Telemetry Ingestion
-Real-time data ingestion API with DynamoDB storage and monitoring
-Updated for Pydantic V2 and modern FastAPI patterns
+API to send in readings from wearable devices and query them.
+Readings are saved to DynamoDB and archived to S3.
 """
 
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field, field_validator, ConfigDict
+import hmac
+import logging
+import os
+from collections import defaultdict
 from contextlib import asynccontextmanager
-from typing import List, Optional, Dict
-from datetime import datetime
+from datetime import datetime, timedelta
+from enum import Enum
+from pathlib import Path
+from typing import Dict, Iterator, List, Optional
+from uuid import uuid4
+
 import boto3
 from boto3.dynamodb.conditions import Key
-import os
-import json
-import logging
-from enum import Enum
 from dotenv import load_dotenv
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, Security
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.security import APIKeyHeader
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-# Load environment variables
+from overview import FIELDS, overview
+from records import hour_prefix, to_item, to_json_lines, to_utc, utc_now
+
 load_dotenv()
 
-# Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# AWS Configuration
 AWS_REGION = os.getenv('AWS_REGION', 'us-east-1')
 DYNAMODB_TABLE = os.getenv('DYNAMODB_TABLE', 'WearableDeviceTelemetry')
 S3_BUCKET = os.getenv('S3_BUCKET', 'wearable-telemetry-data-demo')
+# Websites allowed to call the API from a browser, separated by commas. None by default.
+CORS_ORIGINS = [origin.strip() for origin in os.getenv('CORS_ORIGINS', '').split(',') if origin.strip()]
+MAX_BATCH = 500
+# The same page is the public demo, which has its data beside it. Served from here, it asks this API instead.
+DASHBOARD = (
+    (Path(__file__).parent / 'dashboard' / 'index.html')
+    .read_text(encoding='utf-8')
+    .replace('data-source="sample"', 'data-source="api"')
+)
 
-# Initialize AWS clients
 dynamodb = boto3.resource('dynamodb', region_name=AWS_REGION)
 s3_client = boto3.client('s3', region_name=AWS_REGION)
 cloudwatch = boto3.client('cloudwatch', region_name=AWS_REGION)
 table = dynamodb.Table(DYNAMODB_TABLE)
 
 
-# Lifespan context manager for startup/shutdown events
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup
-    logger.info("Starting Wearable Telemetry API")
-    logger.info(f"DynamoDB Table: {DYNAMODB_TABLE}")
-    logger.info(f"S3 Bucket: {S3_BUCKET}")
-    logger.info(f"AWS Region: {AWS_REGION}")
+    logger.info("Table %s, bucket %s, region %s", DYNAMODB_TABLE, S3_BUCKET, AWS_REGION)
+    if not os.getenv('API_KEY'):
+        logger.warning("API_KEY isn't set, so every request for data will be refused")
     yield
-    # Shutdown
-    logger.info("Shutting down Wearable Telemetry API")
 
 
-# Initialize FastAPI app
+def require_api_key(key: Optional[str] = Security(APIKeyHeader(name='X-API-Key', auto_error=False))) -> None:
+    """Refuse the request unless it carries the key in API_KEY. With no key set, refuse everything."""
+    expected = os.getenv('API_KEY', '')
+    if not expected:
+        raise HTTPException(status_code=503, detail="API_KEY isn't set on the server")
+    if not key or not hmac.compare_digest(key.encode(), expected.encode()):
+        raise HTTPException(status_code=401, detail="Missing or wrong X-API-Key")
+
+
 app = FastAPI(
     title="Wearable Telemetry API",
-    description="Real-time telemetry ingestion for Wi-R enabled wearable devices",
-    version="1.0.0",
+    description="Send in readings from Wi-R wearable devices and query them",
+    version="1.2.0",
     lifespan=lifespan
 )
 
-# CORS configuration
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Configure appropriately for production
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=CORS_ORIGINS,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "X-API-Key"],
 )
+
+PRIVATE = [Depends(require_api_key)]
+
+
+@app.exception_handler(Exception)
+async def hide_details(request: Request, error: Exception) -> JSONResponse:
+    """AWS errors can name the account and its resources, so they go to the log and not to the caller."""
+    return JSONResponse(status_code=500, content={"detail": "Something went wrong. The server log has the details."})
 
 
 # Pydantic Models
@@ -132,308 +154,224 @@ class TelemetryData(BaseModel):
     
     @field_validator('timestamp')
     @classmethod
-    def validate_timestamp(cls, v: str) -> str:
-        """Validate timestamp is in ISO 8601 format"""
-        try:
-            datetime.fromisoformat(v)
-            return v
-        except ValueError:
-            raise ValueError('Invalid ISO format timestamp')
+    def store_as_utc(cls, value: str) -> str:
+        """Times with an offset are converted. Times without one are taken as UTC."""
+        return to_utc(value)
 
 
 class BatchTelemetryData(BaseModel):
-    """Batch telemetry data model"""
-    data: List[TelemetryData]
+    """Several readings at once"""
+    data: List[TelemetryData] = Field(..., max_length=MAX_BATCH)
 
 
 class DeviceQuery(BaseModel):
-    """Device query parameters model"""
+    """Which device, and optionally from when to when"""
     device_id: str
     start_time: Optional[str] = None
     end_time: Optional[str] = None
     limit: int = Field(100, ge=1, le=1000)
 
+    @field_validator('start_time', 'end_time')
+    @classmethod
+    def compare_in_utc(cls, value: Optional[str]) -> Optional[str]:
+        return to_utc(value) if value else None
 
-# Helper Functions
-def publish_cloudwatch_metric(metric_name: str, value: float, unit: str = 'Count'):
-    """Publish custom metrics to CloudWatch"""
+
+# Helpers
+def publish_cloudwatch_metric(metric_name: str, value: float) -> None:
+    """Send a count to CloudWatch. The reading is already saved, so a failure is only logged."""
     try:
         cloudwatch.put_metric_data(
             Namespace='WearableTelemetry',
-            MetricData=[
-                {
-                    'MetricName': metric_name,
-                    'Value': value,
-                    'Unit': unit,
-                    'Timestamp': datetime.now()
-                }
-            ]
+            MetricData=[{'MetricName': metric_name, 'Value': value, 'Unit': 'Count'}]
         )
-    except Exception as e:
-        logger.error(f"Failed to publish CloudWatch metric: {e}")
+    except Exception:
+        logger.exception("Couldn't publish %s", metric_name)
 
 
-def store_to_dynamodb(data: TelemetryData):
-    """Store telemetry data to DynamoDB"""
+def archive_to_s3(readings: List[Dict]) -> None:
+    """Save readings to S3, one file for each hour they cover"""
+    by_hour = defaultdict(list)
+    for reading in readings:
+        by_hour[hour_prefix(datetime.fromisoformat(reading['timestamp']))].append(reading)
+    for prefix, group in by_hour.items():
+        key = f"{prefix}api_{uuid4().hex}.json"
+        try:
+            s3_client.put_object(
+                Bucket=S3_BUCKET, Key=key, Body=to_json_lines(group), ContentType='application/x-ndjson'
+            )
+        except Exception:
+            logger.exception("Couldn't archive %d readings to %s", len(group), key)
+            publish_cloudwatch_metric('ArchiveFailed', len(group))
+
+
+def recent_readings(since: datetime, fields: Optional[List[str]] = None) -> Iterator[Dict]:
+    """Every reading since a time, a page at a time, without scanning the whole table"""
+    options = {}
+    if fields:
+        names = {f"#field{n}": field for n, field in enumerate(fields)}
+        options = {'ProjectionExpression': ', '.join(names), 'ExpressionAttributeNames': names}
+    for status in DeviceStatusEnum:
+        start = {}
+        while True:
+            page = table.query(
+                IndexName='StatusIndex',
+                KeyConditionExpression=Key('status').eq(status.value) & Key('timestamp').gte(since.isoformat()),
+                **options,
+                **start
+            )
+            yield from page['Items']
+            if 'LastEvaluatedKey' not in page:
+                break
+            start = {'ExclusiveStartKey': page['LastEvaluatedKey']}
+
+
+def works(check) -> str:
     try:
-        item = data.model_dump()
-        # Convert floats to strings for DynamoDB Decimal compatibility
-        item = {k: (str(v) if isinstance(v, float) else v) 
-                for k, v in item.items() if v is not None}
-        
-        table.put_item(Item=item)
-        return True
-    except Exception as e:
-        logger.error(f"DynamoDB write error: {e}")
-        raise
+        check()
+        return "healthy"
+    except Exception:
+        logger.exception("Health check failed")
+        return "unhealthy"
 
 
-def archive_to_s3(data: Dict, background: bool = True):
-    """Archive raw telemetry data to S3"""
-    try:
-        timestamp = datetime.fromisoformat(data['timestamp'])
-        s3_key = f"realtime/year={timestamp.year}/month={timestamp.month:02d}/day={timestamp.day:02d}/hour={timestamp.hour:02d}/{data['device_id']}_{timestamp.isoformat()}.json"
-        
-        s3_client.put_object(
-            Bucket=S3_BUCKET,
-            Key=s3_key,
-            Body=json.dumps(data).encode('utf-8'),
-            ContentType='application/json'
-        )
-        logger.info(f"Archived to S3: {s3_key}")
-    except Exception as e:
-        logger.error(f"S3 archive error: {e}")
-
-
-# API Endpoints
+# Endpoints. They're plain functions, so a slow AWS call doesn't hold up other requests.
 @app.get("/")
-async def root():
-    """Health check endpoint"""
+def root():
+    """Whether the service is running"""
     return {
         "service": "Wearable Telemetry API",
         "status": "operational",
-        "version": "1.0.0",
-        "timestamp": datetime.now().isoformat()
+        "version": app.version,
+        "timestamp": utc_now().isoformat()
     }
 
 
 @app.get("/health")
-async def health_check():
-    """Detailed health check"""
-    health_status = {
+def health_check():
+    """Whether the service can reach DynamoDB and S3"""
+    return {
         "api": "healthy",
-        "dynamodb": "unknown",
-        "s3": "unknown",
-        "timestamp": datetime.now().isoformat()
+        "dynamodb": works(table.load),
+        "s3": works(lambda: s3_client.head_bucket(Bucket=S3_BUCKET)),
+        "timestamp": utc_now().isoformat()
     }
-    
-    # Check DynamoDB
-    try:
-        table.table_status
-        health_status["dynamodb"] = "healthy"
-    except Exception as e:
-        health_status["dynamodb"] = f"unhealthy: {str(e)}"
-    
-    # Check S3
-    try:
-        s3_client.head_bucket(Bucket=S3_BUCKET)
-        health_status["s3"] = "healthy"
-    except Exception as e:
-        health_status["s3"] = f"unhealthy: {str(e)}"
-    
-    return health_status
 
 
-@app.post("/telemetry/ingest", status_code=201)
-async def ingest_telemetry(
-    telemetry: TelemetryData,
-    background_tasks: BackgroundTasks
-):
-    """
-    Ingest single telemetry data point
-    """
-    try:
-        # Store to DynamoDB
-        store_to_dynamodb(telemetry)
-        
-        # Archive to S3 in background
-        background_tasks.add_task(archive_to_s3, telemetry.model_dump())
-        
-        # Publish metrics
-        background_tasks.add_task(
-            publish_cloudwatch_metric,
-            'TelemetryIngested',
-            1.0
-        )
-        
-        if telemetry.anomaly_detected:
-            background_tasks.add_task(
-                publish_cloudwatch_metric,
-                'AnomalyDetected',
-                1.0
-            )
-        
-        logger.info(f"Ingested telemetry from device: {telemetry.device_id}")
-        
-        return {
-            "status": "success",
-            "message": "Telemetry data ingested successfully",
-            "device_id": telemetry.device_id,
-            "timestamp": telemetry.timestamp
-        }
-        
-    except Exception as e:
-        logger.error(f"Ingestion error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+@app.post("/telemetry/ingest", status_code=201, dependencies=PRIVATE)
+def ingest_telemetry(telemetry: TelemetryData, background_tasks: BackgroundTasks):
+    """Save one reading"""
+    reading = telemetry.model_dump(mode='json')
+    table.put_item(Item=to_item(reading))
+
+    background_tasks.add_task(archive_to_s3, [reading])
+    background_tasks.add_task(publish_cloudwatch_metric, 'TelemetryIngested', 1)
+    if telemetry.anomaly_detected:
+        background_tasks.add_task(publish_cloudwatch_metric, 'AnomalyDetected', 1)
+
+    return {
+        "status": "success",
+        "message": "Telemetry data ingested successfully",
+        "device_id": telemetry.device_id,
+        "timestamp": telemetry.timestamp
+    }
 
 
-@app.post("/telemetry/batch", status_code=201)
-async def ingest_batch_telemetry(
-    batch: BatchTelemetryData,
-    background_tasks: BackgroundTasks
-):
-    """
-    Ingest multiple telemetry data points in batch
-    """
-    try:
-        success_count = 0
-        failed_count = 0
-        
-        for telemetry in batch.data:
-            try:
-                store_to_dynamodb(telemetry)
-                background_tasks.add_task(archive_to_s3, telemetry.model_dump())
-                success_count += 1
-            except Exception as e:
-                logger.error(f"Failed to ingest data point: {e}")
-                failed_count += 1
-        
-        # Publish batch metrics
-        background_tasks.add_task(
-            publish_cloudwatch_metric,
-            'BatchTelemetryIngested',
-            float(success_count)
-        )
-        
-        logger.info(f"Batch ingestion: {success_count} success, {failed_count} failed")
-        
-        return {
-            "status": "completed",
-            "total": len(batch.data),
-            "successful": success_count,
-            "failed": failed_count
-        }
-        
-    except Exception as e:
-        logger.error(f"Batch ingestion error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+@app.post("/telemetry/batch", status_code=201, dependencies=PRIVATE)
+def ingest_batch_telemetry(batch: BatchTelemetryData, background_tasks: BackgroundTasks):
+    """Save up to 500 readings. Sending the same batch again replaces them, so it's safe to retry."""
+    readings = [telemetry.model_dump(mode='json') for telemetry in batch.data]
+    # A batch can hold the same device and time twice; the last one wins
+    with table.batch_writer(overwrite_by_pkeys=['device_id', 'timestamp']) as writer:
+        for reading in readings:
+            writer.put_item(Item=to_item(reading))
+
+    if readings:
+        background_tasks.add_task(archive_to_s3, readings)
+        background_tasks.add_task(publish_cloudwatch_metric, 'TelemetryIngested', len(readings))
+        anomalies = sum(reading['anomaly_detected'] for reading in readings)
+        if anomalies:
+            background_tasks.add_task(publish_cloudwatch_metric, 'AnomalyDetected', anomalies)
+
+    return {"status": "completed", "total": len(readings)}
 
 
-@app.post("/telemetry/query")
-async def query_telemetry(query: DeviceQuery):
-    """
-    Query telemetry data for a specific device
-    """
-    try:
-        # Build query parameters
-        key_condition = Key('device_id').eq(query.device_id)
-        
-        if query.start_time and query.end_time:
-            key_condition &= Key('timestamp').between(
-                query.start_time,
-                query.end_time
-            )
-        elif query.start_time:
-            key_condition &= Key('timestamp').gte(query.start_time)
-        
-        # Query DynamoDB
-        response = table.query(
-            KeyConditionExpression=key_condition,
-            Limit=query.limit,
-            ScanIndexForward=False  # Most recent first
-        )
-        
-        items = response.get('Items', [])
-        
-        return {
-            "device_id": query.device_id,
-            "count": len(items),
-            "data": items
-        }
-        
-    except Exception as e:
-        logger.error(f"Query error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+@app.post("/telemetry/query", dependencies=PRIVATE)
+def query_telemetry(query: DeviceQuery):
+    """A device's readings, newest first"""
+    condition = Key('device_id').eq(query.device_id)
+    if query.start_time and query.end_time:
+        if query.start_time > query.end_time:
+            raise HTTPException(status_code=422, detail="start_time is after end_time")
+        condition &= Key('timestamp').between(query.start_time, query.end_time)
+    elif query.start_time:
+        condition &= Key('timestamp').gte(query.start_time)
+    elif query.end_time:
+        condition &= Key('timestamp').lte(query.end_time)
+
+    items = table.query(KeyConditionExpression=condition, Limit=query.limit, ScanIndexForward=False)['Items']
+    return {"device_id": query.device_id, "count": len(items), "data": items}
 
 
-@app.get("/devices/active")
-async def get_active_devices():
-    """
-    Get list of currently active devices
-    """
-    try:
-        # Query using GSI on status
-        response = table.query(
-            IndexName='StatusIndex',
-            KeyConditionExpression=Key('status').eq('active'),
-            Limit=100
-        )
-        
-        devices = {}
-        for item in response.get('Items', []):
-            device_id = item.get('device_id')
-            if device_id:
-                if device_id not in devices:
-                    devices[device_id] = item
-                else:
-                    # Keep most recent
-                    if item.get('timestamp', '') > devices[device_id].get('timestamp', ''):
-                        devices[device_id] = item
-        
-        return {
-            "active_device_count": len(devices),
-            "devices": list(devices.values())
-        }
-        
-    except Exception as e:
-        logger.error(f"Active devices query error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+@app.get("/devices/active", dependencies=PRIVATE)
+def get_active_devices(minutes: int = Query(15, ge=1, le=1440)):
+    """Devices whose newest reading in the last few minutes says they're active"""
+    newest: Dict[str, Dict] = {}
+    for item in recent_readings(utc_now() - timedelta(minutes=minutes)):
+        seen = newest.get(item['device_id'])
+        if seen is None or item['timestamp'] > seen['timestamp']:
+            newest[item['device_id']] = item
+    active = [item for item in newest.values() if item['status'] == DeviceStatusEnum.ACTIVE.value]
+    return {"active_device_count": len(active), "devices": active}
 
 
-@app.get("/metrics/summary")
-async def get_metrics_summary():
-    """
-    Get summary metrics across all devices
-    """
-    try:
-        # This is a simplified version - in production, use aggregated data
-        response = table.scan(Limit=1000)
-        items = response.get('Items', [])
-        
-        if not items:
-            return {"message": "No data available"}
-        
-        # Calculate summary metrics
-        total_devices = len(set(item.get('device_id') for item in items))
-        avg_battery = sum(float(item.get('battery_percentage', 0)) for item in items) / len(items)
-        avg_connection_quality = sum(float(item.get('wir_connection_quality_percent', 0)) for item in items) / len(items)
-        anomaly_count = sum(1 for item in items if item.get('anomaly_detected') == 'True' or item.get('anomaly_detected') == True)
-        
-        return {
-            "total_records": len(items),
-            "unique_devices": total_devices,
-            "average_battery_percent": round(avg_battery, 2),
-            "average_connection_quality": round(avg_connection_quality, 2),
-            "anomalies_detected": anomaly_count,
-            "timestamp": datetime.now().isoformat()
-        }
-        
-    except Exception as e:
-        logger.error(f"Metrics summary error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+@app.get("/metrics/summary", dependencies=PRIVATE)
+def get_metrics_summary(hours: int = Query(24, ge=1, le=168)):
+    """Averages and anomalies over the last day, or up to a week. Counts every reading in that time."""
+    devices = set()
+    total = anomalies = 0
+    battery = quality = 0.0
+    fields = ['device_id', 'battery_percentage', 'wir_connection_quality_percent', 'anomaly_detected']
+    for item in recent_readings(utc_now() - timedelta(hours=hours), fields):
+        total += 1
+        devices.add(item['device_id'])
+        battery += float(item['battery_percentage'])
+        quality += float(item['wir_connection_quality_percent'])
+        # Rows saved by older versions hold the text "True"
+        anomalies += item.get('anomaly_detected') in (True, 'True')
+
+    summary = {"hours": hours, "total_records": total, "timestamp": utc_now().isoformat()}
+    if not total:
+        return {**summary, "message": "No data available"}
+    return {
+        **summary,
+        "unique_devices": len(devices),
+        "average_battery_percent": round(battery / total, 2),
+        "average_connection_quality": round(quality / total, 2),
+        "anomalies_detected": anomalies
+    }
 
 
-# Run with: uvicorn fastapi_service:app --reload --host 0.0.0.0 --port 8000
+@app.get("/metrics/overview", dependencies=PRIVATE)
+def get_overview(hours: int = Query(24, ge=1, le=168)):
+    """What the dashboard shows: totals, how they changed over time, and each device's newest reading"""
+    now = utc_now()
+    return overview(recent_readings(now - timedelta(hours=hours), FIELDS), hours, now)
+
+
+@app.get("/dashboard", response_class=HTMLResponse)
+def dashboard():
+    """The dashboard page. It holds no data: it asks for the API key, then calls /metrics/overview."""
+    return HTMLResponse(DASHBOARD, headers={
+        # The page can only talk to this API, so the key can't be sent anywhere else
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                                   "connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; "
+                                   "frame-ancestors 'none'",
+        'Cache-Control': 'no-cache'
+    })
+
+
+# Run with: uvicorn fastapi_service:app --reload
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host=os.getenv('API_HOST', '127.0.0.1'), port=int(os.getenv('API_PORT', '8000')))

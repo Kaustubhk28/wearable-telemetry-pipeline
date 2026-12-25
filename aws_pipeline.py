@@ -11,6 +11,10 @@ from typing import List, Dict
 import gzip
 from io import BytesIO
 
+from dotenv import load_dotenv
+
+from records import to_item, to_json_lines, utc_now
+
 
 class AWSDataPipeline:
     """Manages data upload and pipeline setup in AWS"""
@@ -31,11 +35,9 @@ class AWSDataPipeline:
                     Bucket=self.bucket_name,
                     CreateBucketConfiguration={'LocationConstraint': self.region}
                 )
-            print(f"✓ Created S3 bucket: {self.bucket_name}")
+            print(f"Created S3 bucket: {self.bucket_name}")
         except self.s3_client.exceptions.BucketAlreadyOwnedByYou:
-            print(f"✓ S3 bucket already exists: {self.bucket_name}")
-        except Exception as e:
-            print(f"✗ Error creating bucket: {e}")
+            print(f"S3 bucket already exists: {self.bucket_name}")
     
     def upload_historical_data(self, data: List[Dict], compress: bool = True):
         """
@@ -63,17 +65,17 @@ class AWSDataPipeline:
             s3_key = f"raw/year={date_obj.year}/month={date_obj.month:02d}/day={date_obj.day:02d}/data.json"
             
             # Prepare data
-            json_data = json.dumps(daily_data, indent=2)
+            json_data = to_json_lines(daily_data)
             
             if compress:
                 # Compress for storage efficiency
                 s3_key += '.gz'
                 buffer = BytesIO()
                 with gzip.GzipFile(fileobj=buffer, mode='wb') as gz_file:
-                    gz_file.write(json_data.encode('utf-8'))
+                    gz_file.write(json_data)
                 data_bytes = buffer.getvalue()
             else:
-                data_bytes = json_data.encode('utf-8')
+                data_bytes = json_data
             
             # Upload to S3
             self.s3_client.put_object(
@@ -91,7 +93,7 @@ class AWSDataPipeline:
             if uploaded_count % 5 == 0:
                 print(f"  Uploaded {uploaded_count} files...")
         
-        print(f"✓ Uploaded {uploaded_count} daily data files to S3")
+        print(f"Uploaded {uploaded_count} daily data files to S3")
         print(f"  Total records: {len(data):,}")
         print(f"  Compression: {'enabled' if compress else 'disabled'}")
     
@@ -116,55 +118,35 @@ class AWSDataPipeline:
                             {'AttributeName': 'status', 'KeyType': 'HASH'},
                             {'AttributeName': 'timestamp', 'KeyType': 'RANGE'}
                         ],
-                        'Projection': {'ProjectionType': 'ALL'},
-                        'ProvisionedThroughput': {
-                            'ReadCapacityUnits': 5,
-                            'WriteCapacityUnits': 5
-                        }
+                        'Projection': {'ProjectionType': 'ALL'}
                     }
                 ],
-                ProvisionedThroughput={
-                    'ReadCapacityUnits': 10,
-                    'WriteCapacityUnits': 10
-                },
-                StreamSpecification={
-                    'StreamEnabled': True,
-                    'StreamViewType': 'NEW_AND_OLD_IMAGES'
-                }
+                BillingMode='PAY_PER_REQUEST'
             )
             
             # Wait for table to be created
             table.meta.client.get_waiter('table_exists').wait(TableName=table_name)
-            print(f"✓ Created DynamoDB table: {table_name}")
+            print(f"Created DynamoDB table: {table_name}")
             
         except self.dynamodb.meta.client.exceptions.ResourceInUseException:
-            print(f"✓ DynamoDB table already exists: {table_name}")
-        except Exception as e:
-            print(f"✗ Error creating DynamoDB table: {e}")
+            print(f"DynamoDB table already exists: {table_name}")
     
-    def upload_to_dynamodb(self, data: List[Dict], table_name: str = 'WearableDeviceTelemetry', batch_size: int = 25):
+    def upload_to_dynamodb(self, data: List[Dict], table_name: str = 'WearableDeviceTelemetry'):
         """Upload data to DynamoDB in batches"""
         print(f"\nUploading data to DynamoDB...")
         
         table = self.dynamodb.Table(table_name)
         
-        # Process in batches (DynamoDB batch limit is 25)
+        # The batch writer splits these into groups of 25 and retries
         total_uploaded = 0
-        for i in range(0, len(data), batch_size):
-            batch = data[i:i + batch_size]
-            
-            with table.batch_writer() as writer:
-                for record in batch:
-                    # Convert float values to strings for DynamoDB
-                    item = {k: (str(v) if isinstance(v, (int, float, bool)) else v) 
-                           for k, v in record.items() if v is not None}
-                    writer.put_item(Item=item)
-            
-            total_uploaded += len(batch)
-            if total_uploaded % 500 == 0:
-                print(f"  Uploaded {total_uploaded:,} records...")
+        with table.batch_writer() as writer:
+            for record in data:
+                writer.put_item(Item=to_item(record))
+                total_uploaded += 1
+                if total_uploaded % 1000 == 0:
+                    print(f"  Uploaded {total_uploaded:,} records...")
         
-        print(f"✓ Uploaded {total_uploaded:,} records to DynamoDB")
+        print(f"Uploaded {total_uploaded:,} records to DynamoDB")
     
     def generate_data_manifest(self, data: List[Dict]) -> Dict:
         """Generate metadata manifest for the dataset"""
@@ -216,7 +198,7 @@ class AWSDataPipeline:
             ContentType='application/json'
         )
         
-        print(f"✓ Uploaded data manifest to S3")
+        print(f"Uploaded data manifest to S3")
         return manifest
 
 
@@ -228,7 +210,7 @@ class LocalDataManager:
         """Load data from JSON file"""
         with open(filename, 'r') as f:
             data = json.load(f)
-        print(f"✓ Loaded {len(data):,} records from {filename}")
+        print(f"Loaded {len(data):,} records from {filename}")
         return data
     
     @staticmethod
@@ -239,14 +221,14 @@ class LocalDataManager:
         with open(filename, 'r') as f:
             reader = csv.DictReader(f)
             data = list(reader)
-        print(f"✓ Loaded {len(data):,} records from {filename}")
+        print(f"Loaded {len(data):,} records from {filename}")
         return data
     
     @staticmethod
     def validate_data(data: List[Dict]) -> bool:
         """Validate data structure"""
         if not data:
-            print("✗ No data to validate")
+            print("No data to validate")
             return False
         
         required_fields = ['device_id', 'timestamp', 'status']
@@ -255,10 +237,10 @@ class LocalDataManager:
         missing_fields = [f for f in required_fields if f not in sample]
         
         if missing_fields:
-            print(f"✗ Missing required fields: {missing_fields}")
+            print(f"Missing required fields: {missing_fields}")
             return False
         
-        print(f"✓ Data validation passed")
+        print(f"Data validation passed")
         return True
 
 
@@ -269,9 +251,10 @@ if __name__ == "__main__":
     print("=" * 70)
     
     # Configuration
-    BUCKET_NAME = 'wearable-telemetry-data-demo'  # Change this to your bucket name
-    REGION = 'us-east-1'
-    TABLE_NAME = 'WearableDeviceTelemetry'
+    load_dotenv()
+    BUCKET_NAME = os.getenv('S3_BUCKET', 'wearable-telemetry-data-demo')
+    REGION = os.getenv('AWS_REGION', 'us-east-1')
+    TABLE_NAME = os.getenv('DYNAMODB_TABLE', 'WearableDeviceTelemetry')
     DATA_FILE = 'wearable_telemetry_data.json'
     
     # Step 1: Load local data
@@ -309,22 +292,17 @@ if __name__ == "__main__":
     print("\n[Step 7] Creating DynamoDB table...")
     pipeline.create_dynamodb_table(TABLE_NAME)
     
-    # Optional: Upload sample data to DynamoDB (last 24 hours)
+    # The last day goes into DynamoDB, so the API has something to show
     print("\n[Step 8] Uploading recent data to DynamoDB...")
-    cutoff_time = datetime.now() - timedelta(days=1)
+    cutoff_time = utc_now() - timedelta(days=1)
     recent_data = [r for r in data if datetime.fromisoformat(r['timestamp']) > cutoff_time]
     
     if recent_data:
-        pipeline.upload_to_dynamodb(recent_data[:1000], TABLE_NAME)  # Limit to 1000 for demo
+        pipeline.upload_to_dynamodb(recent_data, TABLE_NAME)
     
     print("\n" + "=" * 70)
-    print("✓ AWS Data Pipeline Setup Complete!")
+    print("AWS Data Pipeline Setup Complete!")
     print("=" * 70)
     print(f"\nS3 Bucket: s3://{BUCKET_NAME}")
     print(f"DynamoDB Table: {TABLE_NAME}")
     print(f"Region: {REGION}")
-    print("\nNext steps:")
-    print("  1. Set up Lambda function for real-time data ingestion")
-    print("  2. Configure EventBridge for scheduled data generation")
-    print("  3. Create FastAPI microservice for data ingestion")
-    print("  4. Build monitoring dashboard")

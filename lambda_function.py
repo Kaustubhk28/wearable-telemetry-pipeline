@@ -1,48 +1,42 @@
 """
-AWS Lambda Function for Automated Wearable Device Telemetry Generation
-Triggered by EventBridge every 5 minutes to generate real-time telemetry data
+AWS Lambda function that writes one new reading per device each time it runs.
+EventBridge starts it every 5 minutes.
 
-Design Principles:
-- Lightweight: No numpy/pandas dependencies (use Python stdlib only)
-- Efficient: Generates data for all 20 devices in single invocation
-- Resilient: Multi-level error handling with CloudWatch logging
-- Observable: Publishes custom metrics for monitoring
+Uses only the standard library and boto3, which Lambda already has, so the
+package is this file and records.py.
+
+A run can safely be repeated: readings are stamped with the scheduled time, so
+running the same event twice replaces them instead of adding a second set.
 """
 
 import json
-import random
 import os
+import random
+import time
 from datetime import datetime, timedelta
-from decimal import Decimal
+from typing import Dict, List, Optional
+
 import boto3
-from typing import List, Dict, Optional
+from boto3.dynamodb.conditions import Key
 
-# Initialize AWS clients (reused across invocations)
-dynamodb = boto3.resource('dynamodb')
-s3_client = boto3.client('s3')
-cloudwatch = boto3.client('cloudwatch')
+from records import device_profile, fleet, hour_prefix, to_item, to_json_lines, to_utc, utc_now
 
-# Environment variables
-DYNAMODB_TABLE = os.environ.get('DYNAMODB_TABLE', 'WearableDeviceTelemetry')
-S3_BUCKET = os.environ.get('S3_BUCKET', 'wearable-telemetry-data-demo')
-DEVICE_COUNT = int(os.environ.get('DEVICE_COUNT', '20'))
+try:
+    # On your own computer, settings come from .env. Lambda sets them itself.
+    from dotenv import load_dotenv
 
-# Device configuration - Generate IDs based on DEVICE_COUNT
-def get_device_ids():
-    """Generate device IDs based on DEVICE_COUNT environment variable"""
-    count = int(os.environ.get('DEVICE_COUNT', '20'))
-    return [
-        f"WIR-{hex(random.randint(0x10000000, 0xFFFFFFFF))[2:].upper()[:8]}" 
-        for _ in range(count)
-    ]
+    load_dotenv()
+except ImportError:
+    pass
 
-# Initialize device IDs
-DEVICE_TYPES = ["fitness_tracker", "smartwatch", "health_monitor", "sports_band"]
-FIRMWARE_VERSIONS = ["v2.3.5", "v2.4.0", "v2.4.1", "v3.0.0"]
+AWS_REGION = os.environ.get("AWS_REGION", "us-east-1")
+DYNAMODB_TABLE = os.environ.get("DYNAMODB_TABLE", "WearableDeviceTelemetry")
+S3_BUCKET = os.environ.get("S3_BUCKET", "wearable-telemetry-data-demo")
 
-# Device persistent state (simulated - in production, this would be in DynamoDB)
-# For Lambda, we'll generate fresh state each time to keep it stateless
-DEVICE_STATES = {}
+# Created once and reused while Lambda keeps the function warm
+dynamodb = boto3.resource("dynamodb", region_name=AWS_REGION)
+s3_client = boto3.client("s3", region_name=AWS_REGION)
+cloudwatch = boto3.client("cloudwatch", region_name=AWS_REGION)
 
 
 def get_device_status(hour: int) -> str:
@@ -137,328 +131,123 @@ def calculate_battery_drain(current_battery: float, status: str, wir_data_rate: 
     return max(0.0, current_battery - total_drain)
 
 
-def generate_telemetry_point(device_id: str, device_type: str, timestamp: datetime) -> Dict:
-    """
-    Generate single telemetry data point for one device
-    
-    Returns:
-        Dict with all telemetry fields matching API schema
-    """
-    hour = timestamp.hour
-    status = get_device_status(hour)
-    
-    # Device-specific baseline (consistent per device)
-    random.seed(hash(device_id))  # Deterministic randomness per device
-    base_heart_rate = random.randint(60, 80)
-    base_temp = random.uniform(36.5, 37.2)
-    random.seed()  # Reset to true randomness
-    
-    # Get or initialize device state
-    if device_id not in DEVICE_STATES:
-        DEVICE_STATES[device_id] = {
-            "battery": random.uniform(70.0, 100.0),
-            "total_data_mb": 0.0,
-            "start_time": timestamp - timedelta(days=random.randint(1, 90))
-        }
-    
-    state = DEVICE_STATES[device_id]
-    
-    # Generate metrics
-    heart_rate = generate_heart_rate(base_heart_rate, status)
-    
-    # Steps (5-minute interval)
+def last_reading(device_id: str, before: datetime) -> Optional[Dict]:
+    """The device's newest reading before this time, or None if it's new."""
+    page = dynamodb.Table(DYNAMODB_TABLE).query(
+        KeyConditionExpression=Key("device_id").eq(device_id) & Key("timestamp").lt(before.isoformat()),
+        ScanIndexForward=False,
+        Limit=1,
+    )
+    return page["Items"][0] if page["Items"] else None
+
+
+def generate_telemetry_point(
+    device_id: str, device_type: str, timestamp: datetime, last: Optional[Dict] = None
+) -> Dict:
+    """One reading. Battery, uptime and data sent carry on from the device's last one."""
+    profile = device_profile(device_id)
+    status = get_device_status(timestamp.hour)
+    wir = generate_wir_metrics(status)
+
+    if last:
+        elapsed = timestamp - datetime.fromisoformat(last["timestamp"])
+        battery = float(last["battery_percentage"])
+        uptime_hours = float(last["uptime_hours"]) + elapsed / timedelta(hours=1)
+        data_sent_mb = float(last["total_data_transmitted_mb"])
+    else:
+        battery, uptime_hours, data_sent_mb = profile["first_battery"], profile["first_uptime_hours"], 0.0
+
+    battery = calculate_battery_drain(battery, status, wir["wir_data_rate_mbps"])
+    data_sent_mb += wir["wir_data_rate_mbps"] * 5 / 60
+
     if status == "active":
         steps = random.randint(50, 200)
-    elif status == "idle":
-        steps = random.randint(0, 20)
+        temperature = profile["base_temp"] + random.uniform(0.2, 0.8)
     else:
-        steps = 0
-    
-    wir_metrics = generate_wir_metrics(status)
-    
-    # Update device state
-    if wir_metrics["wir_data_rate_mbps"] > 0:
-        state["total_data_mb"] += (wir_metrics["wir_data_rate_mbps"] * 5 / 60)
-    
-    state["battery"] = calculate_battery_drain(
-        state["battery"], 
-        status, 
-        wir_metrics["wir_data_rate_mbps"]
-    )
-    
-    # Body temperature
-    if status == "active":
-        temp = base_temp + random.uniform(0.2, 0.8)
-    else:
-        temp = base_temp + random.uniform(-0.2, 0.3)
-    
-    # Uptime calculation
-    uptime_hours = (timestamp - state["start_time"]).total_seconds() / 3600
-    
-    # Assemble data point
-    data_point = {
-        # Device identification
+        steps = random.randint(0, 20) if status == "idle" else 0
+        temperature = profile["base_temp"] + random.uniform(-0.2, 0.3)
+    offline = status == "offline"
+
+    return {
         "device_id": device_id,
         "device_type": device_type,
-        "firmware_version": random.choice(FIRMWARE_VERSIONS),
+        "firmware_version": profile["firmware_version"],
         "timestamp": timestamp.isoformat(),
-        
-        # Device status
         "status": status,
-        "battery_percentage": str(round(state["battery"], 2)),
-        "uptime_hours": str(round(uptime_hours, 2)),
-        
-        # Physiological metrics
-        "heart_rate_bpm": str(heart_rate) if heart_rate is not None else None,
-        "body_temperature_c": str(round(temp, 2)) if status != "offline" else None,
-        "steps_count": str(steps),
-        "calories_burned": str(round(steps * 0.04, 2)),
-        
-        # Wi-R metrics
-        "wir_data_rate_mbps": str(wir_metrics["wir_data_rate_mbps"]),
-        "wir_energy_efficiency_nj_per_bit": str(wir_metrics["wir_energy_efficiency_nj_per_bit"]),
-        "wir_signal_strength_dbm": str(wir_metrics["wir_signal_strength_dbm"]) if wir_metrics["wir_signal_strength_dbm"] is not None else None,
-        "wir_connection_quality_percent": str(wir_metrics["wir_connection_quality_percent"]),
-        "total_data_transmitted_mb": str(round(state["total_data_mb"], 2)),
-        
-        # Data quality
-        "data_quality_score": str(round(random.uniform(95.0, 100.0), 2)) if status != "offline" else "0",
-        "anomaly_detected": str(random.random() < 0.01)  # 1% anomaly rate
+        "battery_percentage": round(battery, 2),
+        "uptime_hours": round(uptime_hours, 2),
+        "heart_rate_bpm": generate_heart_rate(profile["base_heart_rate"], status),
+        "body_temperature_c": None if offline else round(temperature, 2),
+        "steps_count": steps,
+        "calories_burned": round(steps * 0.04, 2),
+        **wir,
+        "total_data_transmitted_mb": round(data_sent_mb, 2),
+        "data_quality_score": 0.0 if offline else round(random.uniform(95.0, 100.0), 2),
+        "anomaly_detected": random.random() < 0.01,
     }
-    
-    return data_point
 
 
 def store_to_dynamodb(data_points: List[Dict]) -> int:
-    """
-    Store telemetry data to DynamoDB in batches
-    
-    Returns:
-        Number of successfully stored records
-    
-    Error Handling:
-        - Batch write with automatic retry
-        - Individual item failure logging
-        - Continues on partial failures
-    """
-    table = dynamodb.Table(DYNAMODB_TABLE)
-    success_count = 0
-    
-    # DynamoDB batch_write has 25 item limit
-    batch_size = 25
-    
-    try:
-        for i in range(0, len(data_points), batch_size):
-            batch = data_points[i:i + batch_size]
-            
-            with table.batch_writer() as writer:
-                for item in batch:
-                    try:
-                        writer.put_item(Item=item)
-                        success_count += 1
-                    except Exception as item_error:
-                        print(f"Failed to write item {item.get('device_id')}: {str(item_error)}")
-                        # Continue with other items
-        
-        print(f"Successfully stored {success_count}/{len(data_points)} records to DynamoDB")
-        return success_count
-        
-    except Exception as e:
-        print(f"DynamoDB batch write error: {str(e)}")
-        raise
+    """Save the readings and return how many. The batch writer splits them into groups of 25 and retries."""
+    with dynamodb.Table(DYNAMODB_TABLE).batch_writer() as writer:
+        for point in data_points:
+            writer.put_item(Item=to_item(point))
+    return len(data_points)
 
 
-def archive_to_s3(data_points: List[Dict], timestamp: datetime) -> bool:
-    """
-    Archive telemetry data to S3 for long-term storage
-    
-    S3 Key Pattern: realtime/year=YYYY/month=MM/day=DD/hour=HH/batch_TIMESTAMP.json
-    
-    Returns:
-        True if successful, False otherwise
-    """
-    try:
-        s3_key = (
-            f"realtime/year={timestamp.year}/month={timestamp.month:02d}/"
-            f"day={timestamp.day:02d}/hour={timestamp.hour:02d}/"
-            f"batch_{timestamp.strftime('%Y%m%d_%H%M%S')}.json"
-        )
-        
-        s3_client.put_object(
-            Bucket=S3_BUCKET,
-            Key=s3_key,
-            Body=json.dumps(data_points, indent=2).encode('utf-8'),
-            ContentType='application/json',
-            Metadata={
-                'record_count': str(len(data_points)),
-                'generation_timestamp': timestamp.isoformat()
-            }
-        )
-        
-        print(f"Archived {len(data_points)} records to S3: {s3_key}")
-        return True
-        
-    except Exception as e:
-        print(f"S3 archive error: {str(e)}")
-        # Non-critical error - DynamoDB is source of truth
-        return False
+def archive_to_s3(data_points: List[Dict], timestamp: datetime) -> str:
+    """Save the readings as one file, one JSON object per line, and return its key."""
+    key = f"{hour_prefix(timestamp)}batch_{timestamp:%Y%m%d_%H%M%S}.json"
+    s3_client.put_object(
+        Bucket=S3_BUCKET, Key=key, Body=to_json_lines(data_points), ContentType="application/x-ndjson"
+    )
+    return key
 
 
-def publish_metrics(success_count: int, total_count: int, duration_ms: float):
-    """
-    Publish custom CloudWatch metrics for monitoring
-    
-    Metrics:
-        - TelemetryGenerated: Count of successful generations
-        - GenerationFailures: Count of failures
-        - GenerationDuration: Execution time in milliseconds
-    """
+def publish_metrics(stored: int, duration_ms: float) -> None:
+    """Send the run's numbers to CloudWatch. The readings are already saved, so a failure is only logged."""
     try:
         cloudwatch.put_metric_data(
-            Namespace='WearableTelemetry/Lambda',
+            Namespace="WearableTelemetry/Lambda",
             MetricData=[
-                {
-                    'MetricName': 'TelemetryGenerated',
-                    'Value': success_count,
-                    'Unit': 'Count',
-                    'Timestamp': datetime.utcnow()
-                },
-                {
-                    'MetricName': 'GenerationFailures',
-                    'Value': total_count - success_count,
-                    'Unit': 'Count',
-                    'Timestamp': datetime.utcnow()
-                },
-                {
-                    'MetricName': 'GenerationDuration',
-                    'Value': duration_ms,
-                    'Unit': 'Milliseconds',
-                    'Timestamp': datetime.utcnow()
-                }
-            ]
+                {"MetricName": "TelemetryGenerated", "Value": stored, "Unit": "Count"},
+                {"MetricName": "GenerationDuration", "Value": duration_ms, "Unit": "Milliseconds"},
+            ],
         )
-        print("Published CloudWatch metrics successfully")
-        
-    except Exception as e:
-        print(f"CloudWatch metrics error: {str(e)}")
-        # Non-critical - don't fail Lambda execution
+    except Exception as error:
+        print(f"Couldn't publish metrics: {error}")
 
 
-def lambda_handler(event, context):
+def lambda_handler(event, context) -> Dict:
+    """Write one reading per device.
+
+    Errors aren't caught here on purpose: Lambda then counts the run as failed,
+    which sets off the alarm and makes Lambda try the same event again.
     """
-    Main Lambda handler - Generates telemetry for all devices
-    
-    Trigger: EventBridge (scheduled every 5 minutes)
-    
-    Returns:
-        Dict with status and execution summary
-    
-    Error Handling:
-        - Multi-level try-catch blocks
-        - CloudWatch Logs for debugging
-        - Custom metrics for monitoring
-        - Graceful degradation (S3 failure doesn't stop DynamoDB)
-    """
-    # Get current device count (may have changed via environment variable)
-    current_device_count = int(os.environ.get('DEVICE_COUNT', '20'))
-    device_ids = get_device_ids()
-    
-    start_time = datetime.utcnow()
-    print(f"Lambda execution started at {start_time.isoformat()}")
-    print(f"Generating telemetry for {current_device_count} devices")
-    
-    try:
-        # Step 1: Generate telemetry data for all devices
-        current_timestamp = datetime.utcnow()
-        data_points = []
-        
-        for i, device_id in enumerate(device_ids):
-            try:
-                device_type = DEVICE_TYPES[i % len(DEVICE_TYPES)]
-                data_point = generate_telemetry_point(device_id, device_type, current_timestamp)
-                data_points.append(data_point)
-                
-            except Exception as device_error:
-                print(f"Error generating data for {device_id}: {str(device_error)}")
-                # Continue with other devices
-        
-        if not data_points:
-            raise Exception("Failed to generate any telemetry data")
-        
-        print(f"Generated {len(data_points)} data points")
-        
-        # Step 2: Store to DynamoDB (critical path)
-        try:
-            stored_count = store_to_dynamodb(data_points)
-        except Exception as db_error:
-            print(f"CRITICAL: DynamoDB storage failed: {str(db_error)}")
-            raise  # Fail Lambda if DynamoDB fails
-        
-        # Step 3: Archive to S3 (best effort - non-critical)
-        s3_success = archive_to_s3(data_points, current_timestamp)
-        
-        # Step 4: Publish metrics
-        end_time = datetime.utcnow()
-        duration_ms = (end_time - start_time).total_seconds() * 1000
-        publish_metrics(stored_count, len(data_points), duration_ms)
-        
-        # Success response
-        response = {
-            'statusCode': 200,
-            'body': json.dumps({
-                'message': 'Telemetry generation successful',
-                'devices_processed': len(data_points),
-                'dynamodb_stored': stored_count,
-                's3_archived': s3_success,
-                'execution_time_ms': round(duration_ms, 2),
-                'timestamp': current_timestamp.isoformat()
-            })
-        }
-        
-        print(f"Lambda execution completed successfully in {duration_ms:.2f}ms")
-        return response
-        
-    except Exception as e:
-        # Top-level error handler
-        print(f"LAMBDA EXECUTION FAILED: {str(e)}")
-        
-        # Publish failure metric
-        try:
-            cloudwatch.put_metric_data(
-                Namespace='WearableTelemetry/Lambda',
-                MetricData=[{
-                    'MetricName': 'LambdaExecutionFailures',
-                    'Value': 1,
-                    'Unit': 'Count',
-                    'Timestamp': datetime.utcnow()
-                }]
-            )
-        except:
-            pass  # Best effort
-        
-        # Return error response
-        return {
-            'statusCode': 500,
-            'body': json.dumps({
-                'message': 'Telemetry generation failed',
-                'error': str(e),
-                'timestamp': datetime.utcnow().isoformat()
-            })
-        }
+    started = time.monotonic()
+    scheduled = (event or {}).get("time")
+    timestamp = datetime.fromisoformat(to_utc(scheduled)) if scheduled else utc_now()
+
+    data_points = [
+        generate_telemetry_point(**device, timestamp=timestamp, last=last_reading(device["device_id"], timestamp))
+        for device in fleet(int(os.environ.get("DEVICE_COUNT", "20")))
+    ]
+    stored = store_to_dynamodb(data_points)
+    key = archive_to_s3(data_points, timestamp)
+
+    duration_ms = round((time.monotonic() - started) * 1000, 2)
+    publish_metrics(stored, duration_ms)
+    result = {
+        "message": "Telemetry generation successful",
+        "devices_processed": len(data_points),
+        "dynamodb_stored": stored,
+        "s3_key": key,
+        "execution_time_ms": duration_ms,
+        "timestamp": timestamp.isoformat(),
+    }
+    print(json.dumps(result))
+    return {"statusCode": 200, "body": json.dumps(result)}
 
 
-# For local testing
 if __name__ == "__main__":
-    # Simulate Lambda invocation
-    test_event = {}
-    test_context = type('Context', (), {
-        'function_name': 'telemetry-generator',
-        'memory_limit_in_mb': 128,
-        'invoked_function_arn': 'arn:aws:lambda:us-east-1:123456789012:function:telemetry-generator'
-    })()
-    
-    result = lambda_handler(test_event, test_context)
-    print("\n" + "="*70)
-    print("Test Execution Result:")
-    print("="*70)
-    print(json.dumps(result, indent=2))
+    print(json.dumps(lambda_handler({}, None), indent=2))

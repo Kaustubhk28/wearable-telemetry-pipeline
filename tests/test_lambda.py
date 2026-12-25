@@ -1,92 +1,26 @@
-"""
-Unit Tests for Lambda Function
-Tests Lambda handler, data generation logic, and AWS integrations
+"""The Lambda function: how readings are made, and what a run saves"""
 
-Test Strategy:
-- Mock AWS services with moto
-- Test Lambda handler execution
-- Validate data generation logic
-- Test error handling and recovery
-"""
+import json
+from datetime import datetime, timedelta
+from unittest.mock import patch
 
 import pytest
-import json
-import os
-from datetime import datetime
-from unittest.mock import Mock, patch, MagicMock
-import boto3
-from moto import mock_dynamodb, mock_s3, mock_cloudwatch
 
-# Import Lambda function
-import sys
-sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+import lambda_function
+from data_simulator import DeviceFleet
 from lambda_function import (
-    lambda_handler,
-    get_device_status,
-    generate_heart_rate,
-    generate_wir_metrics,
     calculate_battery_drain,
+    generate_heart_rate,
     generate_telemetry_point,
-    store_to_dynamodb,
-    archive_to_s3,
-    publish_metrics
+    generate_wir_metrics,
+    get_device_status,
+    lambda_handler,
+    last_reading,
 )
 
-
-@pytest.fixture
-def lambda_context():
-    """Create mock Lambda context"""
-    context = Mock()
-    context.function_name = "telemetry-generator"
-    context.memory_limit_in_mb = 128
-    context.invoked_function_arn = "arn:aws:lambda:us-east-1:123456789012:function:telemetry-generator"
-    context.aws_request_id = "test-request-id-12345"
-    return context
-
-
-@pytest.fixture
-def lambda_event():
-    """Create mock Lambda event"""
-    return {
-        "source": "aws.events",
-        "detail-type": "Scheduled Event",
-        "time": datetime.utcnow().isoformat()
-    }
-
-
-@pytest.fixture
-def aws_mocks():
-    """Setup mocked AWS resources"""
-    with mock_dynamodb(), mock_s3(), mock_cloudwatch():
-        # Create DynamoDB table
-        dynamodb = boto3.resource('dynamodb', region_name='us-east-1')
-        table = dynamodb.create_table(
-            TableName='WearableDeviceTelemetry',
-            KeySchema=[
-                {'AttributeName': 'device_id', 'KeyType': 'HASH'},
-                {'AttributeName': 'timestamp', 'KeyType': 'RANGE'}
-            ],
-            AttributeDefinitions=[
-                {'AttributeName': 'device_id', 'AttributeType': 'S'},
-                {'AttributeName': 'timestamp', 'AttributeType': 'S'},
-            ],
-            BillingMode='PAY_PER_REQUEST'
-        )
-        
-        # Create S3 bucket
-        s3 = boto3.client('s3', region_name='us-east-1')
-        s3.create_bucket(Bucket='wearable-telemetry-data-demo')
-        
-        # Set environment variables
-        os.environ['DYNAMODB_TABLE'] = 'WearableDeviceTelemetry'
-        os.environ['S3_BUCKET'] = 'wearable-telemetry-data-demo'
-        os.environ['DEVICE_COUNT'] = '5'
-        
-        yield {
-            'dynamodb': dynamodb,
-            's3': s3,
-            'table': table
-        }
+EVENT = {"source": "aws.events", "detail-type": "Scheduled Event", "time": "2026-12-24T10:30:00Z"}
+LATER = {**EVENT, "time": "2026-12-24T10:35:00Z"}
+WHEN = datetime(2026, 12, 24, 10, 30)
 
 
 class TestDeviceStatusLogic:
@@ -283,269 +217,83 @@ class TestBatteryCalculation:
         assert high_drain <= low_drain
 
 
-class TestTelemetryGeneration:
-    """Test complete telemetry point generation"""
-    
-    def test_generate_telemetry_point_structure(self):
-        """Test generated telemetry has all required fields"""
-        device_id = "WIR-TEST1234"
-        device_type = "fitness_tracker"
-        timestamp = datetime.utcnow()
-        
-        data_point = generate_telemetry_point(device_id, device_type, timestamp)
-        
-        required_fields = [
-            'device_id', 'device_type', 'firmware_version', 'timestamp',
-            'status', 'battery_percentage', 'uptime_hours',
-            'steps_count', 'calories_burned',
-            'wir_data_rate_mbps', 'wir_energy_efficiency_nj_per_bit',
-            'wir_connection_quality_percent', 'total_data_transmitted_mb',
-            'data_quality_score', 'anomaly_detected'
-        ]
-        
-        for field in required_fields:
-            assert field in data_point, f"Missing field: {field}"
-    
-    def test_generate_telemetry_point_types(self):
-        """Test field types are strings (for DynamoDB compatibility)"""
-        device_id = "WIR-TEST1234"
-        device_type = "fitness_tracker"
-        timestamp = datetime.utcnow()
-        
-        data_point = generate_telemetry_point(device_id, device_type, timestamp)
-        
-        # Most fields should be strings for DynamoDB
-        assert isinstance(data_point['device_id'], str)
-        assert isinstance(data_point['timestamp'], str)
-        assert isinstance(data_point['battery_percentage'], str)
-    
-    def test_generate_multiple_points_consistency(self):
-        """Test multiple points from same device maintain consistency"""
-        device_id = "WIR-TEST1234"
-        device_type = "fitness_tracker"
-        
-        data_points = []
-        for _ in range(5):
-            timestamp = datetime.utcnow()
-            data_points.append(generate_telemetry_point(device_id, device_type, timestamp))
-        
-        # Device ID should be consistent
-        device_ids = set(d['device_id'] for d in data_points)
-        assert len(device_ids) == 1
-        
-        # Device type should be consistent
-        device_types = set(d['device_type'] for d in data_points)
-        assert len(device_types) == 1
+class TestTelemetryPoint:
+    def test_has_the_same_fields_as_the_simulator(self):
+        live = generate_telemetry_point("WIR-TEST1234", "smartwatch", WHEN)
+        assert set(live) == set(DeviceFleet(1).generate_batch(WHEN)[0])
+
+    def test_types(self):
+        point = generate_telemetry_point("WIR-TEST1234", "smartwatch", WHEN)
+        assert isinstance(point["battery_percentage"], float)
+        assert isinstance(point["steps_count"], int)
+        assert isinstance(point["anomaly_detected"], bool)
+
+    def test_carries_on_from_the_last_reading(self):
+        first = generate_telemetry_point("WIR-TEST1234", "smartwatch", WHEN)
+        first["battery_percentage"] = 50.0
+        with patch.object(lambda_function, "get_device_status", return_value="active"):
+            second = generate_telemetry_point("WIR-TEST1234", "smartwatch", WHEN + timedelta(hours=1), last=first)
+        assert 49.5 < second["battery_percentage"] < 50
+        assert second["uptime_hours"] == pytest.approx(first["uptime_hours"] + 1, abs=0.02)
+        assert second["total_data_transmitted_mb"] > first["total_data_transmitted_mb"]
+        assert second["firmware_version"] == first["firmware_version"]
+
+    def test_offline_device_sends_no_body_data(self):
+        with patch.object(lambda_function, "get_device_status", return_value="offline"):
+            point = generate_telemetry_point("WIR-TEST1234", "smartwatch", WHEN)
+        assert (point["heart_rate_bpm"], point["body_temperature_c"], point["steps_count"]) == (None, None, 0)
 
 
-class TestDynamoDBStorage:
-    """Test DynamoDB storage functionality"""
-    
-    def test_store_to_dynamodb_success(self, aws_mocks):
-        """Test successful storage to DynamoDB"""
-        data_points = [
-            {
-                'device_id': 'WIR-TEST1234',
-                'timestamp': datetime.utcnow().isoformat(),
-                'status': 'active',
-                'battery_percentage': '85.5'
-            }
-        ]
-        
-        success_count = store_to_dynamodb(data_points)
-        assert success_count == 1
-    
-    def test_store_multiple_records(self, aws_mocks):
-        """Test storing multiple records"""
-        data_points = [
-            {
-                'device_id': f'WIR-TEST{i:04d}',
-                'timestamp': datetime.utcnow().isoformat(),
-                'status': 'active',
-                'battery_percentage': '85.5'
-            }
-            for i in range(10)
-        ]
-        
-        success_count = store_to_dynamodb(data_points)
-        assert success_count == 10
-    
-    def test_store_large_batch(self, aws_mocks):
-        """Test storing batch larger than DynamoDB limit (25)"""
-        data_points = [
-            {
-                'device_id': f'WIR-TEST{i:04d}',
-                'timestamp': datetime.utcnow().isoformat(),
-                'status': 'active',
-                'battery_percentage': '85.5'
-            }
-            for i in range(50)
-        ]
-        
-        success_count = store_to_dynamodb(data_points)
-        assert success_count == 50
+class TestHandler:
+    def test_saves_one_reading_per_device(self, table, files):
+        body = json.loads(lambda_handler(EVENT, None)["body"])
+        assert (body["devices_processed"], body["dynamodb_stored"]) == (5, 5)
 
+        items = table.scan()["Items"]
+        assert {item["timestamp"] for item in items} == {"2026-12-24T10:30:00"}
+        [(key, saved)] = files().items()
+        assert key == body["s3_key"] == "realtime/year=2026/month=12/day=24/hour=10/batch_20261224_103000.json"
+        archived = [json.loads(line) for line in saved.splitlines()]
+        assert {r["device_id"] for r in archived} == {i["device_id"] for i in items}
 
-class TestS3Archival:
-    """Test S3 archival functionality"""
-    
-    def test_archive_to_s3_success(self, aws_mocks):
-        """Test successful archival to S3"""
-        data_points = [
-            {
-                'device_id': 'WIR-TEST1234',
-                'timestamp': datetime.utcnow().isoformat(),
-                'status': 'active'
-            }
-        ]
-        
-        timestamp = datetime.utcnow()
-        result = archive_to_s3(data_points, timestamp)
-        
-        assert result is True
-    
-    def test_s3_key_format(self, aws_mocks):
-        """Test S3 key follows partitioning pattern"""
-        data_points = [{'device_id': 'WIR-TEST1234', 'timestamp': datetime.utcnow().isoformat()}]
-        timestamp = datetime(2025, 1, 20, 15, 30, 0)
-        
-        archive_to_s3(data_points, timestamp)
-        
-        # Verify object was created with correct key pattern
-        s3_client = boto3.client('s3', region_name='us-east-1')
-        response = s3_client.list_objects_v2(
-            Bucket='wearable-telemetry-data-demo',
-            Prefix='realtime/year=2025/month=01/day=20/hour=15/'
-        )
-        
-        assert response.get('KeyCount', 0) > 0
+    def test_the_same_devices_report_every_time(self, table):
+        """An older version made up 20 new devices on every run"""
+        lambda_handler(EVENT, None)
+        lambda_handler(LATER, None)
+        items = table.scan()["Items"]
+        assert len(items) == 10
+        assert {item["device_id"] for item in items} == {d.device_id for d in DeviceFleet(5).devices}
 
+    def test_running_the_same_event_twice_adds_nothing(self, table, files):
+        lambda_handler(EVENT, None)
+        lambda_handler(EVENT, None)
+        assert (table.scan()["Count"], len(files())) == (5, 1)
 
-class TestMetricsPublishing:
-    """Test CloudWatch metrics publishing"""
-    
-    def test_publish_metrics_success(self, aws_mocks):
-        """Test successful metrics publishing"""
-        # Should not raise exception
-        publish_metrics(success_count=10, total_count=10, duration_ms=500.0)
-    
-    def test_publish_metrics_with_failures(self, aws_mocks):
-        """Test metrics publishing with some failures"""
-        # Should handle partial failures
-        publish_metrics(success_count=8, total_count=10, duration_ms=750.0)
+    def test_continues_from_what_the_loader_saved(self, aws, table):
+        history = DeviceFleet(5).generate_batch(WHEN - timedelta(minutes=5))
+        aws.upload_to_dynamodb(history, "test-table")
+        lambda_handler(EVENT, None)
+        for old in history:
+            new = last_reading(old["device_id"], WHEN + timedelta(seconds=1))
+            assert float(new["uptime_hours"]) == pytest.approx(old["uptime_hours"] + 5 / 60, abs=0.02)
 
+    @pytest.mark.parametrize("event", [{}, None])
+    def test_works_without_a_scheduled_time(self, event, table):
+        lambda_handler(event, None)
+        assert table.scan()["Count"] == 5
 
-class TestLambdaHandler:
-    """Test main Lambda handler"""
-    
-    def test_lambda_handler_success(self, lambda_event, lambda_context, aws_mocks):
-        """Test successful Lambda execution"""
-        response = lambda_handler(lambda_event, lambda_context)
-        
-        assert response['statusCode'] == 200
-        body = json.loads(response['body'])
-        
-        assert body['message'] == 'Telemetry generation successful'
-        assert body['devices_processed'] == 5  # DEVICE_COUNT is set to 5
-        assert body['dynamodb_stored'] > 0
-        assert 'execution_time_ms' in body
-    
-    def test_lambda_handler_response_structure(self, lambda_event, lambda_context, aws_mocks):
-        """Test Lambda response has correct structure"""
-        response = lambda_handler(lambda_event, lambda_context)
-        
-        assert 'statusCode' in response
-        assert 'body' in response
-        
-        body = json.loads(response['body'])
-        assert isinstance(body, dict)
-        assert 'timestamp' in body
-    
-    def test_lambda_handler_generates_all_devices(self, lambda_event, lambda_context, aws_mocks):
-        """Test Lambda generates data for all devices"""
-        response = lambda_handler(lambda_event, lambda_context)
-        body = json.loads(response['body'])
-        
-        # Should process all configured devices
-        assert body['devices_processed'] == int(os.environ.get('DEVICE_COUNT', '5'))
-    
-    def test_lambda_handler_stores_to_dynamodb(self, lambda_event, lambda_context, aws_mocks):
-        """Test Lambda stores data to DynamoDB"""
-        response = lambda_handler(lambda_event, lambda_context)
-        
-        # Verify data was written to DynamoDB
-        table = aws_mocks['dynamodb'].Table('WearableDeviceTelemetry')
-        scan_response = table.scan()
-        
-        assert scan_response['Count'] > 0
-    
-    @patch('lambda_function.store_to_dynamodb')
-    def test_lambda_handler_error_handling(self, mock_store, lambda_event, lambda_context, aws_mocks):
-        """Test Lambda handles DynamoDB errors"""
-        mock_store.side_effect = Exception("DynamoDB error")
-        
-        response = lambda_handler(lambda_event, lambda_context)
-        
-        assert response['statusCode'] == 500
-        body = json.loads(response['body'])
-        assert 'error' in body
-    
-    def test_lambda_handler_execution_time(self, lambda_event, lambda_context, aws_mocks):
-        """Test Lambda completes within reasonable time"""
-        import time
-        
-        start = time.time()
-        response = lambda_handler(lambda_event, lambda_context)
-        duration = time.time() - start
-        
-        assert response['statusCode'] == 200
-        assert duration < 5.0, f"Lambda took {duration:.2f}s, should be < 5s"
-    
-    def test_lambda_handler_with_custom_device_count(self, lambda_event, lambda_context, aws_mocks):
-        """Test Lambda respects DEVICE_COUNT environment variable"""
-        os.environ['DEVICE_COUNT'] = '10'
-        
-        # Need to reload lambda_function module to pick up new env var
-        # For this test, we'll just verify the response structure
-        response = lambda_handler(lambda_event, lambda_context)
-        
-        assert response['statusCode'] == 200
+    def test_device_count_setting(self, monkeypatch, table):
+        monkeypatch.setenv("DEVICE_COUNT", "30")
+        lambda_handler(EVENT, None)
+        assert table.scan()["Count"] == 30
 
+    @pytest.mark.parametrize("step", ["store_to_dynamodb", "archive_to_s3"])
+    def test_a_failed_save_fails_the_run(self, step):
+        """Lambda only retries, and the alarm only goes off, if the error gets out"""
+        with patch.object(lambda_function, step, side_effect=RuntimeError("AWS is down")):
+            with pytest.raises(RuntimeError):
+                lambda_handler(EVENT, None)
 
-class TestEdgeCases:
-    """Test edge cases and error scenarios"""
-    
-    def test_empty_event(self, lambda_context, aws_mocks):
-        """Test Lambda handles empty event"""
-        response = lambda_handler({}, lambda_context)
-        
-        # Should still succeed
-        assert response['statusCode'] in [200, 500]
-    
-    def test_none_event(self, lambda_context, aws_mocks):
-        """Test Lambda handles None event"""
-        response = lambda_handler(None, lambda_context)
-        
-        assert response['statusCode'] in [200, 500]
-    
-    def test_missing_environment_variables(self, lambda_event, lambda_context):
-        """Test Lambda handles missing environment variables"""
-        # Remove env vars temporarily
-        original_table = os.environ.pop('DYNAMODB_TABLE', None)
-        original_bucket = os.environ.pop('S3_BUCKET', None)
-        
-        try:
-            response = lambda_handler(lambda_event, lambda_context)
-            # Should use defaults or fail gracefully
-            assert 'statusCode' in response
-        finally:
-            # Restore env vars
-            if original_table:
-                os.environ['DYNAMODB_TABLE'] = original_table
-            if original_bucket:
-                os.environ['S3_BUCKET'] = original_bucket
-
-
-# Run tests with: pytest tests/test_lambda.py -v
-if __name__ == "__main__":
-    pytest.main([__file__, "-v", "--tb=short"])
+    def test_a_metrics_problem_doesnt(self):
+        with patch.object(lambda_function.cloudwatch, "put_metric_data", side_effect=RuntimeError("no metrics")):
+            assert lambda_handler(EVENT, None)["statusCode"] == 200

@@ -1,2 +1,2 @@
-﻿# Run all tests
-pytest tests/ -v --cov=. --cov-report=term-missing
+# Run all tests. AWS is simulated, so no account is needed.
+pytest tests -q
