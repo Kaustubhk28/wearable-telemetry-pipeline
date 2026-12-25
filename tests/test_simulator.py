@@ -12,6 +12,7 @@ Test Coverage:
 
 import pytest
 import json
+import random
 from datetime import datetime, timedelta
 from data_simulator import (
     WearableDataSimulator,
@@ -213,6 +214,7 @@ class TestWearableDataSimulator:
     
     def test_anomaly_detection_rate(self, device):
         """Test anomaly detection is approximately 1%"""
+        random.seed(1)  # Without this, chance alone fails it about 1 time in 30
         anomaly_count = 0
         total_samples = 1000
         

@@ -1,39 +1,45 @@
-"""
-Integration Tests for FastAPI Telemetry Service
-Tests API endpoints, data validation, and AWS integrations
+"""The API: who can use it, what it accepts, and what it gives back"""
 
-Test Strategy:
-- Unit tests with mocked AWS services (fast, no AWS costs)
-- Integration tests with real AWS (thorough, run manually)
-- Edge cases and error scenarios
-"""
-
-import pytest
 import json
-from datetime import datetime, timedelta
-from fastapi.testclient import TestClient
-from unittest.mock import Mock, patch, MagicMock
-import boto3
-from moto import mock_dynamodb, mock_s3, mock_cloudwatch
+from datetime import timedelta
+from decimal import Decimal
+from unittest.mock import patch
 
-# Import FastAPI app
-from fastapi_service import app, TelemetryData, DeviceStatusEnum
+import boto3
+import pytest
+from fastapi.testclient import TestClient
+
+import fastapi_service
+from fastapi_service import app
+from records import utc_now
+
+KEY = {"X-API-Key": "test-key"}
+PRIVATE = [
+    ("POST", "/telemetry/ingest"),
+    ("POST", "/telemetry/batch"),
+    ("POST", "/telemetry/query"),
+    ("GET", "/devices/active"),
+    ("GET", "/metrics/summary"),
+    ("GET", "/metrics/overview"),
+]
 
 
 @pytest.fixture
 def client():
-    """Create test client for FastAPI app"""
-    return TestClient(app)
+    return TestClient(app, headers=KEY, raise_server_exceptions=False)
 
 
 @pytest.fixture
-def sample_telemetry_data():
-    """Generate sample telemetry data for testing"""
+def anyone():
+    return TestClient(app, raise_server_exceptions=False)
+
+
+def reading(**changes):
     return {
         "device_id": "WIR-TEST1234",
         "device_type": "fitness_tracker",
         "firmware_version": "v2.3.5",
-        "timestamp": datetime.now().isoformat(),
+        "timestamp": utc_now().isoformat(),
         "status": "active",
         "battery_percentage": 85.5,
         "uptime_hours": 120.5,
@@ -47,491 +53,257 @@ def sample_telemetry_data():
         "wir_connection_quality_percent": 98.5,
         "total_data_transmitted_mb": 125.3,
         "data_quality_score": 99.2,
-        "anomaly_detected": False
+        "anomaly_detected": False,
+        **changes,
     }
 
 
-class TestHealthEndpoints:
-    """Test health check and status endpoints"""
-    
-    def test_root_endpoint(self, client):
-        """Test root health check endpoint"""
-        response = client.get("/")
-        
-        assert response.status_code == 200
-        data = response.json()
-        
-        assert data["service"] == "Wearable Telemetry API"
-        assert data["status"] == "operational"
-        assert "version" in data
-        assert "timestamp" in data
-    
-    def test_health_check_endpoint(self, client):
-        """Test detailed health check endpoint"""
-        response = client.get("/health")
-        
-        assert response.status_code == 200
-        data = response.json()
-        
-        assert "api" in data
-        assert "dynamodb" in data
-        assert "s3" in data
-        assert "timestamp" in data
-        assert data["api"] == "healthy"
-    
-    def test_health_response_structure(self, client):
-        """Test health check returns proper JSON structure"""
-        response = client.get("/health")
-        data = response.json()
-        
-        # Verify timestamp is valid ISO format
-        timestamp = data.get("timestamp")
-        assert timestamp is not None
-        datetime.fromisoformat(timestamp)  # Should not raise exception
+def ago(**time):
+    return (utc_now() - timedelta(**time)).isoformat()
 
 
-class TestTelemetryIngestion:
-    """Test telemetry data ingestion endpoints"""
-    
-    @mock_dynamodb
-    @mock_s3
-    @mock_cloudwatch
-    def test_ingest_valid_telemetry(self, client, sample_telemetry_data):
-        """Test ingesting valid telemetry data"""
-        # Mock AWS resources
-        self._setup_aws_mocks()
-        
-        response = client.post("/telemetry/ingest", json=sample_telemetry_data)
-        
-        assert response.status_code == 201
-        data = response.json()
-        
-        assert data["status"] == "success"
-        assert data["device_id"] == "WIR-TEST1234"
-        assert "timestamp" in data
-    
-    def test_ingest_missing_required_field(self, client, sample_telemetry_data):
-        """Test validation error when required field is missing"""
-        invalid_data = sample_telemetry_data.copy()
-        del invalid_data["device_id"]  # Remove required field
-        
-        response = client.post("/telemetry/ingest", json=invalid_data)
-        
-        assert response.status_code == 422  # Validation error
-        error_data = response.json()
-        assert "detail" in error_data
-    
-    def test_ingest_invalid_status(self, client, sample_telemetry_data):
-        """Test validation error for invalid status value"""
-        invalid_data = sample_telemetry_data.copy()
-        invalid_data["status"] = "invalid_status"
-        
-        response = client.post("/telemetry/ingest", json=invalid_data)
-        
-        assert response.status_code == 422
-    
-    def test_ingest_invalid_battery_percentage(self, client, sample_telemetry_data):
-        """Test validation error for battery percentage out of range"""
-        invalid_data = sample_telemetry_data.copy()
-        invalid_data["battery_percentage"] = 150  # Invalid: > 100
-        
-        response = client.post("/telemetry/ingest", json=invalid_data)
-        
-        assert response.status_code == 422
-    
-    def test_ingest_negative_steps(self, client, sample_telemetry_data):
-        """Test validation error for negative step count"""
-        invalid_data = sample_telemetry_data.copy()
-        invalid_data["steps_count"] = -10
-        
-        response = client.post("/telemetry/ingest", json=invalid_data)
-        
-        assert response.status_code == 422
-    
-    def test_ingest_invalid_timestamp(self, client, sample_telemetry_data):
-        """Test validation error for invalid timestamp format"""
-        invalid_data = sample_telemetry_data.copy()
-        invalid_data["timestamp"] = "not-a-valid-timestamp"
-        
-        response = client.post("/telemetry/ingest", json=invalid_data)
-        
-        assert response.status_code == 422
-    
-    def test_ingest_heart_rate_constraints(self, client, sample_telemetry_data):
-        """Test heart rate validation constraints"""
-        invalid_data = sample_telemetry_data.copy()
-        invalid_data["heart_rate_bpm"] = 300  # Invalid: > 250
-        
-        response = client.post("/telemetry/ingest", json=invalid_data)
-        
-        assert response.status_code == 422
-    
-    def test_ingest_offline_device(self, client, sample_telemetry_data):
-        """Test ingesting data from offline device"""
-        offline_data = sample_telemetry_data.copy()
-        offline_data["status"] = "offline"
-        offline_data["heart_rate_bpm"] = None
-        offline_data["body_temperature_c"] = None
-        
-        # This should still be valid
-        response = client.post("/telemetry/ingest", json=offline_data)
-        
-        # May succeed or fail depending on DynamoDB availability
-        assert response.status_code in [201, 500]
-    
-    @mock_dynamodb
-    @mock_s3
-    @mock_cloudwatch
-    def test_batch_ingestion(self, client, sample_telemetry_data):
-        """Test batch telemetry ingestion"""
-        self._setup_aws_mocks()
-        
-        # Create batch of 5 data points
-        batch_data = {
-            "data": [
-                {**sample_telemetry_data, "device_id": f"WIR-TEST{i:04d}"}
-                for i in range(5)
-            ]
-        }
-        
-        response = client.post("/telemetry/batch", json=batch_data)
-        
-        assert response.status_code == 201
-        data = response.json()
-        
-        assert data["status"] == "completed"
-        assert data["total"] == 5
-        assert data["successful"] >= 0
-        assert data["failed"] >= 0
-        assert data["successful"] + data["failed"] == 5
-    
-    def test_batch_ingestion_empty(self, client):
-        """Test batch ingestion with empty data array"""
-        response = client.post("/telemetry/batch", json={"data": []})
-        
-        assert response.status_code == 201
-        data = response.json()
-        assert data["total"] == 0
-    
-    def test_batch_ingestion_mixed_validity(self, client, sample_telemetry_data):
-        """Test batch with mix of valid and invalid data"""
-        valid_data = sample_telemetry_data
-        invalid_data = sample_telemetry_data.copy()
-        invalid_data["battery_percentage"] = 150  # Invalid
-        
-        batch = {
-            "data": [valid_data, invalid_data]
-        }
-        
-        response = client.post("/telemetry/batch", json=batch)
-        
-        # Should reject entire batch due to validation error
-        assert response.status_code == 422
-    
-    @staticmethod
-    def _setup_aws_mocks():
-        """Setup mocked AWS resources for testing"""
-        import os
-        
-        # Setup DynamoDB
-        dynamodb = boto3.resource('dynamodb', region_name='us-east-1')
-        table = dynamodb.create_table(
-            TableName='WearableDeviceTelemetry',
-            KeySchema=[
-                {'AttributeName': 'device_id', 'KeyType': 'HASH'},
-                {'AttributeName': 'timestamp', 'KeyType': 'RANGE'}
-            ],
-            AttributeDefinitions=[
-                {'AttributeName': 'device_id', 'AttributeType': 'S'},
-                {'AttributeName': 'timestamp', 'AttributeType': 'S'},
-            ],
-            BillingMode='PAY_PER_REQUEST'
+class TestAccess:
+    @pytest.mark.parametrize("method, path", PRIVATE)
+    def test_needs_the_key(self, anyone, method, path):
+        assert anyone.request(method, path).status_code == 401
+        assert anyone.request(method, path, headers={"X-API-Key": "wrong"}).status_code == 401
+        assert anyone.request(method, path, headers={"X-API-Key": "kéy".encode()}).status_code == 401
+
+    @pytest.mark.parametrize("method, path", PRIVATE)
+    def test_refuses_everything_when_no_key_is_set(self, client, monkeypatch, method, path):
+        monkeypatch.setenv("API_KEY", "")
+        assert client.request(method, path).status_code == 503
+        assert client.request(method, path, headers={"X-API-Key": ""}).status_code == 503
+
+    def test_every_route_is_public_on_purpose_or_needs_the_key(self, anyone):
+        paths = anyone.get("/openapi.json").json()["paths"]
+        found = {(method.upper(), path) for path, methods in paths.items() for method in methods}
+        assert found == set(PRIVATE) | {("GET", "/"), ("GET", "/health"), ("GET", "/dashboard")}
+
+    def test_only_listed_websites_can_call_it_from_a_browser(self, anyone):
+        def allowed(origin):
+            return anyone.get("/", headers={"Origin": origin}).headers.get("access-control-allow-origin")
+
+        assert allowed("https://allowed.example") == "https://allowed.example"
+        assert allowed("https://other.example") is None
+
+    def test_errors_dont_show_aws_details(self, client):
+        with patch.object(fastapi_service.table, "put_item", side_effect=RuntimeError("arn:aws:secret-table")):
+            response = client.post("/telemetry/ingest", json=reading())
+        assert response.status_code == 500
+        assert "arn:aws" not in response.text
+
+
+class TestHealth:
+    def test_root(self, anyone):
+        assert anyone.get("/").json()["status"] == "operational"
+
+    def test_healthy(self, anyone):
+        body = anyone.get("/health").json()
+        assert (body["dynamodb"], body["s3"]) == ("healthy", "healthy")
+
+    def test_notices_a_missing_table(self, anyone, table):
+        table.delete()
+        body = anyone.get("/health").json()
+        assert (body["dynamodb"], body["s3"]) == ("unhealthy", "healthy")
+
+
+class TestIngest:
+    def test_saves_and_archives(self, client, table, files):
+        sent = reading(timestamp="2026-12-24T10:30:00")
+        assert client.post("/telemetry/ingest", json=sent).status_code == 201
+
+        item = table.get_item(Key={"device_id": "WIR-TEST1234", "timestamp": "2026-12-24T10:30:00"})["Item"]
+        assert item["battery_percentage"] == Decimal("85.5")
+        assert item["anomaly_detected"] is False
+        [(key, body)] = files().items()
+        assert key.startswith("realtime/year=2026/month=12/day=24/hour=10/")
+        assert json.loads(body) == sent
+
+    @pytest.mark.parametrize("sent", ["2026-12-24T10:30:00Z", "2026-12-24T05:30:00-05:00", "2026-12-24T10:30:00"])
+    def test_stores_times_in_utc(self, client, sent):
+        body = client.post("/telemetry/ingest", json=reading(timestamp=sent)).json()
+        assert body["timestamp"] == "2026-12-24T10:30:00"
+
+    def test_offline_device_has_no_heart_rate(self, client, table):
+        sent = reading(status="offline", heart_rate_bpm=None, body_temperature_c=None)
+        assert client.post("/telemetry/ingest", json=sent).status_code == 201
+        assert "heart_rate_bpm" not in table.scan()["Items"][0]
+
+    @pytest.mark.parametrize(
+        "field, value",
+        [
+            ("status", "invalid"),
+            ("battery_percentage", 150),
+            ("battery_percentage", -1),
+            ("steps_count", -10),
+            ("timestamp", "not-a-time"),
+            ("heart_rate_bpm", 400),
+            ("body_temperature_c", 50),
+            ("wir_connection_quality_percent", 101),
+        ],
+    )
+    def test_rejects_impossible_values(self, client, table, field, value):
+        assert client.post("/telemetry/ingest", json=reading(**{field: value})).status_code == 422
+        assert table.scan()["Count"] == 0
+
+    def test_rejects_a_missing_field(self, client):
+        incomplete = reading()
+        del incomplete["device_id"]
+        assert client.post("/telemetry/ingest", json=incomplete).status_code == 422
+
+
+class TestBatch:
+    def test_saves_all_and_writes_one_file_an_hour(self, client, table, files):
+        batch = [reading(device_id=f"WIR-{n}", timestamp=f"2026-12-24T1{n % 2}:00:00") for n in range(60)]
+        response = client.post("/telemetry/batch", json={"data": batch})
+        assert (response.status_code, response.json()["total"]) == (201, 60)
+        assert table.scan()["Count"] == 60
+        assert sorted(body.count(b"\n") for body in files().values()) == [30, 30]
+
+    def test_sending_it_twice_changes_nothing(self, client, table):
+        batch = {"data": [reading(device_id=f"WIR-{n}") for n in range(5)]}
+        client.post("/telemetry/batch", json=batch)
+        client.post("/telemetry/batch", json=batch)
+        assert table.scan()["Count"] == 5
+
+    def test_same_device_and_time_twice(self, client, table):
+        when = utc_now().isoformat()
+        batch = [reading(timestamp=when, steps_count=1), reading(timestamp=when, steps_count=2)]
+        assert client.post("/telemetry/batch", json={"data": batch}).status_code == 201
+        assert [item["steps_count"] for item in table.scan()["Items"]] == [2]
+
+    def test_one_bad_reading_rejects_the_batch(self, client, table):
+        batch = {"data": [reading(), reading(battery_percentage=150)]}
+        assert client.post("/telemetry/batch", json=batch).status_code == 422
+        assert table.scan()["Count"] == 0
+
+    def test_empty_and_too_big(self, client, files):
+        assert client.post("/telemetry/batch", json={"data": []}).json()["total"] == 0
+        assert files() == {}
+        assert client.post("/telemetry/batch", json={"data": [reading()] * 501}).status_code == 422
+
+
+class TestQuery:
+    @pytest.fixture(autouse=True)
+    def five_hours(self, client, aws):
+        client.post("/telemetry/batch", json={"data": [reading(timestamp=f"2026-12-24T0{h}:00:00") for h in range(5)]})
+        client.post("/telemetry/ingest", json=reading(device_id="WIR-OTHER"))
+
+    def hours(self, client, **query):
+        response = client.post("/telemetry/query", json={"device_id": "WIR-TEST1234", **query})
+        assert response.status_code == 200, response.text
+        return [int(item["timestamp"][11:13]) for item in response.json()["data"]]
+
+    def test_newest_first_and_only_that_device(self, client):
+        assert self.hours(client) == [4, 3, 2, 1, 0]
+        assert self.hours(client, limit=2) == [4, 3]
+
+    def test_time_range(self, client):
+        assert self.hours(client, start_time="2026-12-24T03:00:00") == [4, 3]
+        assert self.hours(client, end_time="2026-12-24T01:00:00") == [1, 0]
+        assert self.hours(client, start_time="2026-12-24T01:00:00", end_time="2026-12-24T02:00:00Z") == [2, 1]
+
+    def test_gives_numbers_back_as_numbers(self, client):
+        item = client.post("/telemetry/query", json={"device_id": "WIR-TEST1234"}).json()["data"][0]
+        assert (item["battery_percentage"], item["steps_count"]) == (85.5, 150)
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            {},
+            {"device_id": "x", "limit": 2000},
+            {"device_id": "x", "start_time": "yesterday"},
+            {"device_id": "x", "start_time": "2026-12-24", "end_time": "2026-12-23"},
+        ],
+    )
+    def test_rejects_bad_queries(self, client, query):
+        assert client.post("/telemetry/query", json=query).status_code == 422
+
+
+class TestActiveDevices:
+    def test_uses_each_devices_newest_reading(self, client):
+        batch = [
+            reading(device_id="STILL-ACTIVE", timestamp=ago(minutes=10), status="idle"),
+            reading(device_id="STILL-ACTIVE", timestamp=ago(minutes=5)),
+            reading(device_id="NOW-IDLE", timestamp=ago(minutes=10)),
+            reading(device_id="NOW-IDLE", timestamp=ago(minutes=5), status="idle"),
+            reading(device_id="LONG-GONE", timestamp=ago(hours=3)),
+        ]
+        client.post("/telemetry/batch", json={"data": batch})
+
+        body = client.get("/devices/active").json()
+        assert body["active_device_count"] == 1
+        assert [device["device_id"] for device in body["devices"]] == ["STILL-ACTIVE"]
+        assert client.get("/devices/active?minutes=240").json()["active_device_count"] == 2
+
+
+class TestSummary:
+    def test_no_data(self, client):
+        assert client.get("/metrics/summary").json()["message"] == "No data available"
+
+    def test_averages_the_chosen_hours(self, client):
+        batch = [
+            reading(device_id="A", battery_percentage=40, wir_connection_quality_percent=90, anomaly_detected=True),
+            reading(device_id="B", battery_percentage=80, wir_connection_quality_percent=100, status="idle"),
+            reading(device_id="B", battery_percentage=0, timestamp=ago(hours=30)),
+        ]
+        client.post("/telemetry/batch", json={"data": batch})
+
+        day = client.get("/metrics/summary").json()
+        assert (day["total_records"], day["unique_devices"], day["anomalies_detected"]) == (2, 2, 1)
+        assert (day["average_battery_percent"], day["average_connection_quality"]) == (60, 95)
+        assert client.get("/metrics/summary?hours=48").json()["total_records"] == 3
+        assert client.get("/metrics/summary?hours=1000").status_code == 422
+
+    def test_counts_more_than_1000_readings(self, client, aws):
+        """The old version stopped at 1,000. Pages here hold about 100 readings, as big tables' would."""
+        aws.upload_to_dynamodb(
+            [reading(device_id=f"D{n % 20}", timestamp=ago(seconds=n * 20)) for n in range(2500)], "test-table"
         )
-        
-        # Setup S3
-        s3 = boto3.client('s3', region_name='us-east-1')
-        s3.create_bucket(Bucket='wearable-telemetry-data-demo')
+        real_query, pages = fastapi_service.table.query, []
+
+        def small_pages(**options):
+            pages.append(1)
+            return real_query(**{"Limit": 100, **options})
+
+        with patch.object(fastapi_service.table, "query", side_effect=small_pages):
+            body = client.get("/metrics/summary").json()
+        assert (body["total_records"], body["unique_devices"]) == (2500, 20)
+        assert len(pages) >= 25
+
+    def test_reads_rows_saved_by_older_versions(self, client, table):
+        old = {key: str(value) for key, value in reading(anomaly_detected=True).items()}
+        table.put_item(Item=old)
+        body = client.get("/metrics/summary").json()
+        assert (body["average_battery_percent"], body["anomalies_detected"]) == (85.5, 1)
 
 
-class TestQueryEndpoints:
-    """Test data query endpoints"""
-    
-    def test_query_device_telemetry(self, client):
-        """Test querying device telemetry"""
-        query_data = {
-            "device_id": "WIR-TEST1234",
-            "limit": 10
-        }
-        
-        response = client.post("/telemetry/query", json=query_data)
-        
-        # Should succeed even with no data
-        assert response.status_code in [200, 500]
-        
-        if response.status_code == 200:
-            data = response.json()
-            assert "device_id" in data
-            assert "count" in data
-            assert "data" in data
-    
-    def test_query_with_time_range(self, client):
-        """Test querying with start and end time"""
-        start_time = (datetime.now() - timedelta(hours=24)).isoformat()
-        end_time = datetime.now().isoformat()
-        
-        query_data = {
-            "device_id": "WIR-TEST1234",
-            "start_time": start_time,
-            "end_time": end_time,
-            "limit": 50
-        }
-        
-        response = client.post("/telemetry/query", json=query_data)
-        assert response.status_code in [200, 500]
-    
-    def test_query_limit_validation(self, client):
-        """Test query limit validation"""
-        query_data = {
-            "device_id": "WIR-TEST1234",
-            "limit": 2000  # Exceeds max of 1000
-        }
-        
-        response = client.post("/telemetry/query", json=query_data)
-        assert response.status_code == 422
-    
-    def test_query_missing_device_id(self, client):
-        """Test query without device_id"""
-        query_data = {
-            "limit": 10
-        }
-        
-        response = client.post("/telemetry/query", json=query_data)
-        assert response.status_code == 422
+class TestDashboard:
+    def test_page_opens_without_a_key_and_holds_no_data(self, anyone):
+        page = anyone.get("/dashboard")
+        assert page.status_code == 200
+        assert '<html lang="en" data-source="api">' in page.text
+        assert "WIR-" not in page.text
+        assert "connect-src 'self'" in page.headers["content-security-policy"]
+
+    def test_overview_matches_the_summary(self, client):
+        batch = [reading(device_id=f"D{n % 4}", timestamp=ago(minutes=n * 5), anomaly_detected=n == 0) for n in range(40)]
+        client.post("/telemetry/batch", json={"data": batch})
+        overview, summary = client.get("/metrics/overview").json(), client.get("/metrics/summary").json()
+        assert overview["totals"]["readings"] == summary["total_records"] == 40
+        assert overview["totals"]["anomalies"] == summary["anomalies_detected"] == 1
+        assert [device["device_id"] for device in overview["devices"]] == ["D0", "D1", "D2", "D3"]
+
+    def test_overview_with_no_data(self, client):
+        body = client.get("/metrics/overview?hours=168").json()
+        assert (body["devices"], body["totals"]["readings"], len(body["columns"])) == ([], 0, 28)
+        assert client.get("/metrics/overview?hours=1000").status_code == 422
 
 
-class TestDeviceEndpoints:
-    """Test device management endpoints"""
-    
-    def test_get_active_devices(self, client):
-        """Test retrieving active devices"""
-        response = client.get("/devices/active")
-        
-        assert response.status_code in [200, 500]
-        
-        if response.status_code == 200:
-            data = response.json()
-            assert "active_device_count" in data
-            assert "devices" in data
-            assert isinstance(data["devices"], list)
-    
-    def test_active_devices_structure(self, client):
-        """Test active devices response structure"""
-        response = client.get("/devices/active")
-        
-        if response.status_code == 200:
-            data = response.json()
-            
-            # Count should match array length
-            assert data["active_device_count"] == len(data["devices"])
-
-
-class TestMetricsEndpoints:
-    """Test metrics and analytics endpoints"""
-    
-    def test_get_metrics_summary(self, client):
-        """Test retrieving metrics summary"""
-        response = client.get("/metrics/summary")
-        
-        assert response.status_code in [200, 500]
-        
-        if response.status_code == 200:
-            data = response.json()
-            
-            # Check expected fields
-            expected_fields = [
-                "total_records", "unique_devices", 
-                "timestamp"
-            ]
-            
-            for field in expected_fields:
-                assert field in data or "message" in data
-
-
-class TestDataValidation:
-    """Test Pydantic data validation"""
-    
-    def test_telemetry_data_model_valid(self, sample_telemetry_data):
-        """Test TelemetryData model with valid data"""
-        telemetry = TelemetryData(**sample_telemetry_data)
-        
-        assert telemetry.device_id == "WIR-TEST1234"
-        assert telemetry.status == DeviceStatusEnum.ACTIVE
-        assert 0 <= telemetry.battery_percentage <= 100
-    
-    def test_telemetry_data_model_invalid_battery(self, sample_telemetry_data):
-        """Test TelemetryData validation for invalid battery"""
-        invalid_data = sample_telemetry_data.copy()
-        invalid_data["battery_percentage"] = 150
-        
-        with pytest.raises(Exception):  # Pydantic validation error
-            TelemetryData(**invalid_data)
-    
-    def test_telemetry_data_model_invalid_timestamp(self, sample_telemetry_data):
-        """Test timestamp validation"""
-        invalid_data = sample_telemetry_data.copy()
-        invalid_data["timestamp"] = "invalid-timestamp"
-        
-        with pytest.raises(Exception):
-            TelemetryData(**invalid_data)
-    
-    def test_device_status_enum_values(self):
-        """Test DeviceStatusEnum has correct values"""
-        valid_statuses = ["active", "idle", "sleeping", "charging", "offline"]
-        
-        for status in valid_statuses:
-            assert status in [s.value for s in DeviceStatusEnum]
-
-
-class TestErrorHandling:
-    """Test error handling and edge cases"""
-    
-    def test_invalid_endpoint(self, client):
-        """Test accessing non-existent endpoint"""
-        response = client.get("/nonexistent")
-        assert response.status_code == 404
-    
-    def test_wrong_http_method(self, client):
-        """Test using wrong HTTP method"""
-        response = client.get("/telemetry/ingest")  # Should be POST
-        assert response.status_code == 405  # Method not allowed
-    
-    def test_malformed_json(self, client):
-        """Test sending malformed JSON"""
-        response = client.post(
-            "/telemetry/ingest",
-            data="not-valid-json",
-            headers={"Content-Type": "application/json"}
-        )
-        assert response.status_code == 422
-    
-    def test_missing_content_type(self, client, sample_telemetry_data):
-        """Test request without Content-Type header"""
-        response = client.post(
-            "/telemetry/ingest",
-            json=sample_telemetry_data
-            # TestClient should handle Content-Type automatically
-        )
-        # Should still work as TestClient adds proper headers
-        assert response.status_code in [201, 500]
-
-
-class TestCORS:
-    """Test CORS configuration"""
-    
-    def test_cors_headers_present(self, client):
-        """Test CORS headers are present in response"""
-        response = client.get("/")
-        
-        # CORS middleware is configured, verify response is successful
-        assert response.status_code == 200
-    
-    def test_cors_allows_all_origins(self, client):
-        """Test CORS allows all origins (for development)"""
-        headers = {"Origin": "http://localhost:3000"}
-        response = client.get("/", headers=headers)
-        
-        assert response.status_code == 200
-
-
-class TestAPIDocumentation:
-    """Test API documentation endpoints"""
-    
-    def test_openapi_schema(self, client):
-        """Test OpenAPI schema is accessible"""
-        response = client.get("/openapi.json")
-        assert response.status_code == 200
-        
-        schema = response.json()
-        assert "openapi" in schema
-        assert "info" in schema
-        assert "paths" in schema
-    
-    def test_swagger_ui(self, client):
-        """Test Swagger UI is accessible"""
-        response = client.get("/docs")
-        assert response.status_code == 200
-    
-    def test_redoc(self, client):
-        """Test ReDoc is accessible"""
-        response = client.get("/redoc")
-        assert response.status_code == 200
-
-
-# Integration tests with real AWS (run manually with proper AWS credentials)
-# To run: pytest tests/test_api.py -v -m integration
-@pytest.mark.integration
-class TestAWSIntegration:
-    """Integration tests with real AWS services"""
-    
-    def test_real_dynamodb_write(self, client, sample_telemetry_data):
-        """Test writing to real DynamoDB"""
-        response = client.post("/telemetry/ingest", json=sample_telemetry_data)
-        
-        # Should succeed with real AWS credentials
-        assert response.status_code == 201
-        
-        data = response.json()
-        assert data["status"] == "success"
-    
-    def test_real_s3_archive(self, client, sample_telemetry_data):
-        """Test archiving to real S3"""
-        import time
-        
-        response = client.post("/telemetry/ingest", json=sample_telemetry_data)
-        
-        # Wait for background task
-        time.sleep(2)
-        
-        # Verify file exists in S3 (would need S3 client to check)
-        assert response.status_code == 201
-
-
-# Performance tests
-class TestPerformance:
-    """Performance and load tests"""
-    
-    def test_ingestion_performance(self, client, sample_telemetry_data):
-        """Test ingestion endpoint performance"""
-        import time
-        
-        start_time = time.time()
-        
-        # Send 10 requests
-        for _ in range(10):
-            client.post("/telemetry/ingest", json=sample_telemetry_data)
-        
-        duration = time.time() - start_time
-        
-        # Should handle 10 requests in reasonable time
-        assert duration < 10.0, f"10 requests took {duration:.2f}s"
-    
-    def test_concurrent_requests(self, client, sample_telemetry_data):
-        """Test handling concurrent requests"""
-        import concurrent.futures
-        
-        def make_request():
-            return client.post("/telemetry/ingest", json=sample_telemetry_data)
-        
-        # Send 5 concurrent requests
-        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
-            futures = [executor.submit(make_request) for _ in range(5)]
-            results = [f.result() for f in futures]
-        
-        # All should complete (may succeed or fail depending on AWS availability)
-        assert len(results) == 5
-
-
-# Run tests with: pytest tests/test_api.py -v
-# Run integration tests: pytest tests/test_api.py -v --integration
-if __name__ == "__main__":
-    pytest.main([__file__, "-v", "--tb=short"])
+def test_failed_archive_is_counted(client, aws):
+    s3 = boto3.client("s3")
+    s3.delete_bucket(Bucket="test-bucket")
+    with patch.object(fastapi_service, "publish_cloudwatch_metric") as publish:
+        assert client.post("/telemetry/ingest", json=reading()).status_code == 201
+    assert ("ArchiveFailed", 1) in [call.args for call in publish.call_args_list]

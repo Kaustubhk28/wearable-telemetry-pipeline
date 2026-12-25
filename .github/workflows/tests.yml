@@ -14,12 +14,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.13"
           cache: pip
-      - run: pip install -r requirements.txt
-      # AWS is mocked with moto, so these are placeholders
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - run: cfn-lint cloudformation/infrastructure.yml
+      # AWS is simulated with moto, so this needs no account
       - run: pytest tests -q
-        env:
-          AWS_DEFAULT_REGION: us-east-1
-          AWS_ACCESS_KEY_ID: testing
-          AWS_SECRET_ACCESS_KEY: testing
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t api .
+      - name: The API starts, and refuses requests without a key
+        run: |
+          docker run -d --name api -p 8000:8000 -e API_KEY=test api
+          curl --silent --fail --retry 10 --retry-delay 1 --retry-all-errors http://localhost:8000/
+          curl --silent --fail --output /dev/null http://localhost:8000/dashboard
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://localhost:8000/metrics/summary)" = 401

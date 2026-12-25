@@ -1,35 +1,10 @@
-version: '3.8'
-
 services:
   api:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: wearable-telemetry-api
+    build: .
+    image: wearable-telemetry-api:latest
+    # Settings and AWS credentials come from .env. Copy .env.example to start one.
+    env_file: .env
     ports:
-      - "8000:8000"
-    environment:
-      - AWS_REGION=${AWS_REGION:-us-east-1}
-      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
-      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
-      - DYNAMODB_TABLE=${DYNAMODB_TABLE:-WearableDeviceTelemetry}
-      - S3_BUCKET=${S3_BUCKET:-wearable-telemetry-data-demo}
-      - API_HOST=0.0.0.0
-      - API_PORT=8000
-    volumes:
-      - ./fastapi_service.py:/app/fastapi_service.py
-      - ./data_simulator.py:/app/data_simulator.py
-      - ./.env:/app/.env
-    networks:
-      - telemetry-network
+      # Only this computer can reach it
+      - "127.0.0.1:8000:8000"
     restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 40s
-
-networks:
-  telemetry-network:
-    driver: bridge
