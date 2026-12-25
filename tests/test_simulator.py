@@ -39,7 +39,7 @@ class TestWearableDataSimulator:
         assert device.firmware_version.startswith("v")
         assert 60 <= device.base_heart_rate <= 80
         assert 36.5 <= device.base_temp <= 37.2
-        assert 70 <= device.battery_level <= 100
+        assert 20 <= device.battery_level <= 100
         assert device.total_data_transmitted_mb == 0
     
     def test_device_status_sleeping_hours(self, device):
@@ -277,6 +277,24 @@ class TestDeviceFleet:
         # Should have approximately 5 devices * 24 hours = 120 data points
         assert 100 <= len(data) <= 150  # Allow for some variance
     
+    def test_a_charge_lasts_days_and_batteries_run_low(self):
+        """Test devices aren't all near 100%, and never run flat"""
+        random.seed(1)
+        data = DeviceFleet(20).generate_historical_data(days=14)
+        levels = [point["battery_percentage"] for point in data]
+        assert 13 < min(levels) < 15
+        assert 45 < sorted(levels)[len(levels) // 2] < 70
+
+        for device in {point["device_id"] for point in data}:
+            plugged_in, before = [], None
+            for point in data:
+                if point["device_id"] == device:
+                    if point["status"] == "charging" and before != "charging":
+                        plugged_in.append(datetime.fromisoformat(point["timestamp"]))
+                    before = point["status"]
+            gaps = [(b - a) / timedelta(days=1) for a, b in zip(plugged_in, plugged_in[1:])]
+            assert gaps and all(4 < gap < 6 for gap in gaps)
+
     def test_historical_data_chronological(self, fleet):
         """Test historical data is in chronological order"""
         data = fleet.generate_historical_data(days=1, interval_minutes=60)

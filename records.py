@@ -1,6 +1,6 @@
 """
-What every part of the pipeline has to agree on: which devices exist, how times
-are written, and how a reading is stored.
+What every part of the pipeline has to agree on: which devices exist, how their
+batteries behave, how times are written, and how a reading is stored.
 
 Standard library only, because the Lambda package includes this file.
 """
@@ -14,6 +14,8 @@ from typing import Dict, Iterable, List
 
 DEVICE_TYPES = ["fitness_tracker", "smartwatch", "health_monitor", "sports_band"]
 FIRMWARE_VERSIONS = ["v2.3.5", "v2.4.0", "v2.4.1", "v3.0.0"]
+PLUG_IN_BELOW = 15
+UNPLUG_AT = 95
 
 
 def fleet(count: int) -> List[Dict]:
@@ -34,9 +36,22 @@ def device_profile(device_id: str) -> Dict:
         "base_heart_rate": rng.randint(60, 80),
         "base_temp": rng.uniform(36.5, 37.2),
         "firmware_version": rng.choice(FIRMWARE_VERSIONS),
-        "first_battery": rng.uniform(70.0, 100.0),
+        "first_battery": rng.uniform(20.0, 100.0),
         "first_uptime_hours": rng.uniform(24, 90 * 24),
     }
+
+
+def is_charging(battery: float, was_charging: bool) -> bool:
+    """A device is plugged in when it runs low, and stays plugged in until it's nearly full."""
+    return battery < (UNPLUG_AT if was_charging else PLUG_IN_BELOW)
+
+
+def next_battery(battery: float, status: str, data_rate_mbps: float) -> float:
+    """The battery 5 minutes later. A charge lasts about five days, and takes about an hour."""
+    if status == "charging":
+        return min(100.0, battery + random.uniform(5.0, 10.0))
+    drain = 0.09 if status == "active" else 0.045
+    return max(0.0, battery - drain - data_rate_mbps * 0.001)
 
 
 def utc_now() -> datetime:

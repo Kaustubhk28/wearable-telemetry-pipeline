@@ -9,7 +9,7 @@ import json
 from typing import List, Dict
 from enum import Enum
 
-from records import device_profile, fleet, utc_now
+from records import device_profile, fleet, is_charging, next_battery, utc_now
 
 
 class DeviceStatus(Enum):
@@ -35,6 +35,7 @@ class WearableDataSimulator:
         
         # Device state
         self.battery_level = profile["first_battery"]
+        self.charging = False
         self.total_data_transmitted_mb = 0
         self.first_uptime_hours = profile["first_uptime_hours"]
         self.first_seen = None
@@ -45,8 +46,6 @@ class WearableDataSimulator:
             return DeviceStatus.SLEEPING
         elif 6 <= hour < 7:
             return DeviceStatus.ACTIVE  # Morning activity
-        elif random.random() < 0.05:
-            return DeviceStatus.CHARGING
         elif random.random() < 0.02:
             return DeviceStatus.OFFLINE
         elif random.random() < 0.3:
@@ -110,26 +109,14 @@ class WearableDataSimulator:
     
     def _update_battery(self, status: DeviceStatus, wir_metrics: Dict):
         """Update battery level based on usage"""
-        if status == DeviceStatus.CHARGING:
-            self.battery_level = min(100, self.battery_level + random.uniform(5, 10))
-        else:
-            # Wi-R's extreme efficiency means very slow battery drain
-            drain_rate = 0.01  # Base drain per reading
-            
-            if status == DeviceStatus.ACTIVE:
-                drain_rate *= 2
-            
-            # Additional drain based on data transfer
-            data_drain = wir_metrics["data_transfer_rate_mbps"] * 0.001
-            
-            self.battery_level = max(0, self.battery_level - (drain_rate + data_drain))
-        
+        self.battery_level = next_battery(self.battery_level, status.value, wir_metrics["data_transfer_rate_mbps"])
         return round(self.battery_level, 2)
     
     def generate_data_point(self, timestamp: datetime) -> Dict:
         """Generate a single telemetry data point"""
         hour = timestamp.hour
-        status = self._get_device_status(hour)
+        self.charging = is_charging(self.battery_level, self.charging)
+        status = DeviceStatus.CHARGING if self.charging else self._get_device_status(hour)
         
         if self.first_seen is None:
             self.first_seen = timestamp
